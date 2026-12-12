@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "h3c-hcl-mcp"
+version = "0.3.0"
+description = "Local MCP Server for H3C Cloud Lab (HCL 5.x): one-click topology builder, auto-discovery, batch Comware CLI, config backup, and ping testing."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.10.0",
+    "paramiko>=3.0.0",
+    "pywin32>=306; sys_platform == 'win32'",
+]
+
+[project.scripts]
+hcl-mcp = "hcl_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hcl_mcp*"]

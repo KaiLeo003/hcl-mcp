@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+wheelhouse/
+*.pcap
+.venv/
+venv/
+.DS_Store
+Thumbs.db
