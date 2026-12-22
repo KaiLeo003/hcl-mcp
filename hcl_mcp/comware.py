@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import ipaddress
 import re
 import threading
@@ -9,7 +10,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from .discovery import DiscoveredDevice, discover_vms
+from .discovery import DiscoveredDevice, discover_vms, invalidate_vm_cache
+from .logging_utils import get_logger
 from .transports import (
     BaseTransport,
     NamedPipeTransport,
@@ -18,18 +20,40 @@ from .transports import (
     TransportError,
 )
 
+logger = get_logger(__name__)
+
+DEFAULT_MAX_OUTPUT_CHARS = 2_000_000
+_TAIL_WINDOW_CHARS = 2048
+_TAIL_COMPACT_THRESHOLD = 4096
+
 
 ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 )
 MORE_PROMPT_RE = re.compile(r"-{2,}\s*More\s*-{2,}|--\s*More\s*--", re.IGNORECASE)
 
-# Comware prompts: <H3C>, [H3C], [H3C-GigabitEthernet0/0], [~H3C]
-COMWARE_USER_PROMPT_RE = re.compile(r"<([A-Za-z0-9_.\-/]{1,64})>\s*$")
-COMWARE_SYS_PROMPT_RE = re.compile(r"\[(~?[A-Za-z0-9_.\-/]{1,64})\]\s*$")
-# HCL VPCS / PC prompt: VPCS>, PC1>, PC_7>, or shell prompt
-VPCS_PROMPT_RE = re.compile(r"(?:VPCS(?:\[\d+\])?|PC[A-Za-z0-9_\-]*)\s*>\s*$")
-GENERIC_SHELL_PROMPT_RE = re.compile(r"(?:^|\n)[\w@.\-:~/]+[$#>]\s*$")
+# Comware prompts anchored to full line to avoid false matches on data lines ending with [Up] / [Full] / <none>
+COMWARE_USER_PROMPT_RE = re.compile(r"^\s*<([A-Za-z0-9_.\-/]{1,64})>\s*$")
+COMWARE_SYS_PROMPT_RE = re.compile(r"^\s*\[(~?[A-Za-z0-9_.\-/]{1,64})\]\s*$")
+# HCL VPCS / PC prompt: VPCS>, PC1>, PC_7>
+VPCS_PROMPT_RE = re.compile(r"^\s*(?:VPCS(?:\[\d+\])?|PC[A-Za-z0-9_\-]*)\s*>\s*$")
+
+# Known Comware V7/V9 subview suffixes appended after `<sysname>-` in `[sysname-<subview>]`
+COMWARE_SUBVIEW_SUFFIX_RE = re.compile(
+    r"-(?:"
+    r"GigabitEthernet|Ten-GigabitEthernet|FortyGigE|HundredGigE|Twenty-FiveGigE|"
+    r"M-GigabitEthernet|Ethernet|Bridge-Aggregation|Route-Aggregation|"
+    r"LoopBack|NULL|Serial|Tunnel|Vlan-interface|Dialer|Virtual-Template|"
+    r"Aux|line-|vty|console|ui-|ospf|ospfv3|bgp|isis|rip|ripng|mpls|ldp|"
+    r"acl|vlan|wlan|pki|ike|ipsec|local-user|isp|domain|radius|hwtacacs|"
+    r"policy|traffic|qos|dhcp|nat|security-zone|object-group|l2vpn|vsi|evpn|"
+    r"m-lag|irf|stp|lldp|snmp|ssh|telnet|crypto|track|nqa|bfd|vrrp|probe|"
+    r"job|scheduler|user-role|rb|vpn-instance|address-group|server-group|"
+    r"zone-pair|session|netconf|telemetry|smartmc|grpc|sflow|netstream|"
+    r"mirroring-group|service-template|ap|ft|ft-group"
+    r").*$",
+    re.IGNORECASE,
+)
 
 PRESS_ENTER_RE = re.compile(r"Press\s+ENTER\s+to\s+get\s+started", re.IGNORECASE)
 AUTO_CONFIG_RE = re.compile(
@@ -48,8 +72,20 @@ FILENAME_PROMPT_RE = re.compile(
 )
 
 COMWARE_ERROR_RE = re.compile(
-    r"(?:^\s*%\s+(?:Unrecognized|Wrong|Incomplete|Ambiguous|Too many|Invalid|Error|Failed).*$|"
-    r"^\s*Error\s*:.*$)",
+    r"(?:"
+    r"^\s*%\s+(?:Unrecognized|Wrong|Incomplete|Ambiguous|Too many|Invalid|Error|Failed).*$|"
+    r"^\s*Error\s*:.*$|"
+    r"^\s*The\s+(?:IP\s+address|specified|interface|VLAN|VPN|ACL|route|address|configuration|"
+    r"user|name|group|instance|tunnel|policy|rule|port)\b.*?"
+    r"(?:conflicts?|does not exist|doesn't exist|already exists|is invalid|cannot|failed|"
+    r"not found|in use|occupied|out of range).*$|"
+    r"^\s*VLAN\s+\d+\s+does\s+not\s+exist\.?\s*$|"
+    r"^\s*(?:Operation|Configuration|Command|Execution)\s+failed\b.*$|"
+    r"^\s*Permission\s+denied\.?\s*$|"
+    r"^\s*Cannot\s+(?:create|delete|add|remove|modify|configure|bind|unbind|apply|set|"
+    r"change|enable|disable|assign)\b.*$|"
+    r"^\s*Conflict\s+with\b.*$"
+    r")",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -65,7 +101,7 @@ VPCS_PING_OK_RE = re.compile(r"bytes from .+?time=([\d.]+)\s*ms", re.IGNORECASE)
 VPCS_PING_TIMEOUT_RE = re.compile(r"icmp_seq=\d+\s+timeout|not reachable", re.IGNORECASE)
 
 
-def clean_cli_text(raw: str) -> str:
+def clean_cli_text(raw: str, strip_more: bool = True) -> str:
     """Strip ANSI escape codes, NUL padding, carriage returns, and Comware More artifacts."""
     text = raw.replace("\x00", "")
     text = ANSI_ESCAPE_RE.sub("", text)
@@ -80,7 +116,8 @@ def clean_cli_text(raw: str) -> str:
                 chars.append(ch)
         text = "".join(chars)
     text = re.sub(r"\r+\n", "\n", text).replace("\r", "\n")
-    text = MORE_PROMPT_RE.sub("", text)
+    if strip_more:
+        text = MORE_PROMPT_RE.sub("", text)
     return text
 
 
@@ -109,27 +146,50 @@ def detect_prompt(text: str) -> tuple[str | None, str, str]:
         return None, "unknown", "unknown"
 
     last_line = lines[-1]
-    if COMWARE_USER_PROMPT_RE.search(last_line):
+    if COMWARE_USER_PROMPT_RE.match(last_line):
         return last_line, "comware", "user"
-    if COMWARE_SYS_PROMPT_RE.search(last_line):
+    if COMWARE_SYS_PROMPT_RE.match(last_line):
         return last_line, "comware", "system"
-    if VPCS_PROMPT_RE.search(last_line):
+    if VPCS_PROMPT_RE.match(last_line):
         return last_line, "vpcs", "user"
     return None, "unknown", "unknown"
 
 
-def extract_sysname(prompt: str | None) -> str | None:
-    """Extract Comware sysname from `<R1>` or `[R1-GigabitEthernet0/0]`."""
+def extract_sysname(prompt: str | None, known_sysname: str | None = None) -> str | None:
+    """Extract Comware sysname safely, preserving hyphenated names like `MSR36-20_1` or `BJ-Core-R1`."""
     if not prompt:
         return None
-    m1 = COMWARE_USER_PROMPT_RE.search(prompt.strip())
+    stripped = prompt.strip()
+    m1 = COMWARE_USER_PROMPT_RE.match(stripped)
     if m1:
         return m1.group(1)
-    m2 = COMWARE_SYS_PROMPT_RE.search(prompt.strip())
+    m2 = COMWARE_SYS_PROMPT_RE.match(stripped)
     if m2:
         inner = m2.group(1).lstrip("~")
-        return inner.split("-", 1)[0]
+        if known_sysname:
+            if inner == known_sysname or inner.startswith(known_sysname + "-"):
+                return known_sysname
+        stripped_sub = COMWARE_SUBVIEW_SUFFIX_RE.sub("", inner)
+        if stripped_sub:
+            return stripped_sub
+        return inner
     return None
+
+
+def is_comware_subview(prompt: str | None, known_sysname: str | None = None) -> bool:
+    """Return True if a Comware system-view prompt is inside a subview (e.g. `[R1-GigabitEthernet0/0]`)."""
+    if not prompt:
+        return False
+    m2 = COMWARE_SYS_PROMPT_RE.match(prompt.strip())
+    if not m2:
+        return False
+    inner = m2.group(1).lstrip("~")
+    if known_sysname:
+        if inner == known_sysname:
+            return False
+        if inner.startswith(known_sysname + "-"):
+            return True
+    return bool(COMWARE_SUBVIEW_SUFFIX_RE.search(inner))
 
 
 def _strip_echo_and_prompt(output: str, command: str) -> str:
@@ -224,9 +284,10 @@ class CommandResult:
     errors: list[str] = field(default_factory=list)
     needs_confirmation: bool = False
     timed_out: bool = False
+    truncated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "command": self.command,
             "ok": self.ok,
             "view": self.view,
@@ -236,6 +297,9 @@ class CommandResult:
             "timed_out": self.timed_out,
             "output": self.output,
         }
+        if self.truncated:
+            d["truncated"] = True
+        return d
 
 
 class CLISession:
@@ -248,19 +312,40 @@ class CLISession:
         target_desc: str,
         username: str = "",
         password: str = "",
+        vm_uuid: str | None = None,
     ) -> None:
         self.alias = alias
         self.transport = transport
         self.target_desc = target_desc
         self.username = username
         self.password = password
+        self.vm_uuid = vm_uuid
         self.device_type: str = "unknown"
         self.view: str = "unknown"
         self.prompt: str | None = None
+        self.known_sysname: str | None = None
         self.paging_disabled: bool = False
         self.connected_at: float = 0.0
         self.last_used_at: float = 0.0
         self._lock = threading.RLock()
+
+    def _update_prompt_state(self, prompt: str | None, dtype: str, view: str) -> None:
+        if prompt is None:
+            return
+        self.prompt = prompt
+        if dtype != "unknown":
+            self.device_type = dtype
+        if view != "unknown":
+            self.view = view
+        m_user = COMWARE_USER_PROMPT_RE.match(prompt.strip())
+        if m_user:
+            self.known_sysname = m_user.group(1)
+        elif view == "system":
+            m_sys = COMWARE_SYS_PROMPT_RE.match(prompt.strip())
+            if m_sys:
+                inner = m_sys.group(1).lstrip("~")
+                if not is_comware_subview(prompt, self.known_sysname):
+                    self.known_sysname = inner
 
     def connect(self, timeout: float = 10.0, disable_paging: bool = True) -> dict[str, Any]:
         with self._lock:
@@ -280,9 +365,10 @@ class CLISession:
                     timeout=timeout,
                 )
 
-            self.prompt = prompt
-            self.device_type = dtype
-            self.view = view
+            self._update_prompt_state(prompt, dtype, view)
+            if prompt is None:
+                self.device_type = dtype
+                self.view = view
 
             # Disable pagination on Comware user/system view so display outputs don't pause
             if disable_paging and self.device_type == "comware":
@@ -299,21 +385,47 @@ class CLISession:
                 "banner": cleaned[-1500:] if cleaned else "",
             }
 
-    def _drain(self, duration: float = 0.2) -> str:
+    def _drain_bytes(self, duration: float = 0.2) -> bytes:
         end = time.monotonic() + duration
         chunks: list[bytes] = []
-        while time.monotonic() < end:
+        while True:
             data = self.transport.read_available()
             if data:
                 chunks.append(data)
+                if time.monotonic() >= end:
+                    break
             else:
-                time.sleep(0.03)
-        return b"".join(chunks).decode("utf-8", errors="replace")
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.transport.wait_readable(min(remaining, 0.02))
+        return b"".join(chunks)
+
+    def _drain(self, duration: float = 0.2) -> str:
+        return self._drain_bytes(duration).decode("utf-8", errors="replace")
+
+    def _drain_stale(self) -> None:
+        """Quickly flush any buffered asynchronous syslog without an unconditional long sleep."""
+        saw_data = False
+        for _ in range(32):
+            data = self.transport.read_available()
+            if data:
+                saw_data = True
+            else:
+                break
+        if saw_data:
+            # Give a tiny grace window if an async syslog burst was mid-flight
+            self.transport.wait_readable(0.015)
+            for _ in range(16):
+                if not self.transport.read_available():
+                    break
 
     def _wait_for_login_or_prompt(
         self, initial: str, timeout: float
     ) -> tuple[str, str | None, str, str]:
-        buf = initial
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        chunks: list[str] = [initial] if initial else []
+        tail_buf = initial[-_TAIL_WINDOW_CHARS:] if initial else ""
         deadline = time.monotonic() + timeout
         sent_enter_retry = False
         sent_user = False
@@ -323,43 +435,62 @@ class CLISession:
         while time.monotonic() < deadline:
             data = self.transport.read_available()
             if data:
-                buf += data.decode("utf-8", errors="replace")
-                cleaned = clean_cli_text(buf)
-                prompt, dtype, view = detect_prompt(cleaned)
+                piece = decoder.decode(data, final=False)
+                if not piece:
+                    continue
+                chunks.append(piece)
+                tail_buf += piece
+                if len(tail_buf) > _TAIL_COMPACT_THRESHOLD:
+                    tail_buf = tail_buf[-_TAIL_WINDOW_CHARS:]
+                cleaned_tail = clean_cli_text(tail_buf)
+                prompt, dtype, view = detect_prompt(cleaned_tail)
                 if prompt is not None:
-                    return cleaned, prompt, dtype, view
+                    flushed = decoder.decode(b"", final=True)
+                    if flushed:
+                        chunks.append(flushed)
+                    return clean_cli_text("".join(chunks)), prompt, dtype, view
 
-                tail = cleaned[-240:]
+                tail = cleaned_tail[-240:]
                 if AUTO_CONFIG_RE.search(tail):
                     self.transport.write(b"\x03\r\n")
-                    buf = ""
+                    chunks.clear()
+                    tail_buf = ""
                     time.sleep(0.5)
                     continue
                 if PRESS_ENTER_RE.search(tail):
                     self.transport.write(b"\r\n")
-                    buf = ""
+                    chunks.clear()
+                    tail_buf = ""
                     time.sleep(0.2)
                     continue
                 if USERNAME_PROMPT_RE.search(tail) and self.username and not sent_user:
                     self.transport.write((self.username + "\r\n").encode("utf-8"))
                     sent_user = True
-                    buf = ""
+                    chunks.clear()
+                    tail_buf = ""
                     time.sleep(0.2)
                     continue
                 if PASSWORD_PROMPT_RE.search(tail) and self.password and not sent_pass:
                     self.transport.write((self.password + "\r\n").encode("utf-8"))
                     sent_pass = True
-                    buf = ""
+                    chunks.clear()
+                    tail_buf = ""
                     time.sleep(0.2)
                     continue
             else:
-                if not sent_enter_retry and (time.monotonic() - start) > 1.5:
+                now = time.monotonic()
+                if not sent_enter_retry and (now - start) > 1.5:
                     self.transport.write(b"\r\n")
                     sent_enter_retry = True
-                time.sleep(0.05)
+                remaining = deadline - now
+                if remaining > 0:
+                    self.transport.wait_readable(min(remaining, 0.03))
 
-        cleaned = clean_cli_text(buf)
-        prompt, dtype, view = detect_prompt(cleaned)
+        flushed = decoder.decode(b"", final=True)
+        if flushed:
+            chunks.append(flushed)
+        cleaned = clean_cli_text("".join(chunks))
+        prompt, dtype, view = detect_prompt(cleaned[-_TAIL_WINDOW_CHARS:])
         return cleaned, prompt, dtype, view
 
     def _disable_paging_best_effort(self) -> None:
@@ -380,6 +511,7 @@ class CLISession:
         timeout: float = 15.0,
         confirm: bool = False,
         max_pages: int = 80,
+        max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     ) -> CommandResult:
         with self._lock:
             if not self.transport.is_connected():
@@ -387,12 +519,19 @@ class CLISession:
             self.last_used_at = time.monotonic()
 
             # Flush any stale asynchronous log/syslog noise before sending command
-            _ = self._drain(0.06)
+            self._drain_stale()
 
             payload = (command + "\r\n").encode("utf-8")
             self.transport.write(payload)
 
-            raw_buf = ""
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            chunks: list[str] = []
+            total_chars = 0
+            truncated = False
+            tail_buf = ""
+            has_newline = False
+            idle_checked = False
+
             deadline = time.monotonic() + timeout
             last_data_at = time.monotonic()
             pages = 0
@@ -402,35 +541,66 @@ class CLISession:
             dtype = self.device_type
             view = self.view
 
+            def _append_text(piece: str) -> None:
+                nonlocal total_chars, truncated, tail_buf, has_newline
+                if not piece:
+                    return
+                if "\n" in piece or "\r" in piece:
+                    has_newline = True
+                if max_output_chars and max_output_chars > 0:
+                    if not truncated:
+                        remain = max_output_chars - total_chars
+                        if len(piece) <= remain:
+                            chunks.append(piece)
+                            total_chars += len(piece)
+                        else:
+                            if remain > 0:
+                                chunks.append(piece[:remain])
+                                total_chars += remain
+                            truncated = True
+                else:
+                    chunks.append(piece)
+                    total_chars += len(piece)
+
+                tail_buf += piece
+                if len(tail_buf) > _TAIL_COMPACT_THRESHOLD:
+                    tail_buf = tail_buf[-_TAIL_WINDOW_CHARS:]
+
             while time.monotonic() < deadline:
                 chunk = self.transport.read_available()
                 if chunk:
-                    raw_buf += chunk.decode("utf-8", errors="replace")
+                    piece = decoder.decode(chunk, final=False)
+                    if not piece:
+                        continue
+                    _append_text(piece)
                     last_data_at = time.monotonic()
-                    cleaned = clean_cli_text(raw_buf)
-                    tail = cleaned[-250:]
+                    self.last_used_at = last_data_at
+                    idle_checked = False
+
+                    cleaned_tail = clean_cli_text(tail_buf, strip_more=False)
+                    tail = cleaned_tail[-250:]
 
                     # Handle ---- More ---- pagination
                     if MORE_PROMPT_RE.search(tail):
                         pages += 1
                         if pages <= max_pages:
                             self.transport.write(b" ")
-                            # Remove the matched More marker so we don't double-trigger
-                            raw_buf = MORE_PROMPT_RE.sub("", raw_buf)
-                            time.sleep(0.05)
+                            tail_buf = MORE_PROMPT_RE.sub("", tail_buf)
+                            time.sleep(0.04)
                             continue
                         else:
                             # Abort paging with 'q'
                             self.transport.write(b"q")
-                            time.sleep(0.1)
+                            tail_buf = MORE_PROMPT_RE.sub("", tail_buf)
+                            time.sleep(0.08)
                             continue
 
                     # Handle confirmation prompts [Y/N]
                     if CONFIRM_PROMPT_RE.search(tail):
                         if confirm:
                             self.transport.write(b"Y\r\n")
-                            raw_buf += "\n"
-                            time.sleep(0.15)
+                            _append_text("\n")
+                            time.sleep(0.12)
                             continue
                         else:
                             needs_confirm = True
@@ -440,45 +610,48 @@ class CLISession:
                     if FILENAME_PROMPT_RE.search(tail):
                         if confirm:
                             self.transport.write(b"\r\n")
-                            raw_buf += "\n"
-                            time.sleep(0.15)
+                            _append_text("\n")
+                            time.sleep(0.12)
                             continue
                         else:
                             needs_confirm = True
                             break
 
                     # Check for returned CLI prompt (must appear after a newline following command echo)
-                    if "\n" in cleaned and (
-                        time.monotonic() - self.last_used_at > 0.08
-                    ):
-                        p, dt, vw = detect_prompt(cleaned)
+                    if has_newline:
+                        p, dt, vw = detect_prompt(cleaned_tail)
                         if p is not None:
-                            # Wait a tiny quiet window to ensure prompt isn't mid-output
-                            quiet_chunk = self._drain(0.05)
-                            if quiet_chunk:
-                                raw_buf += quiet_chunk
+                            # Conservative quiet confirmation window to ensure prompt isn't mid-output
+                            quiet_bytes = self._drain_bytes(0.035)
+                            if quiet_bytes:
+                                quiet_piece = decoder.decode(quiet_bytes, final=False)
+                                _append_text(quiet_piece)
+                                last_data_at = time.monotonic()
                                 continue
                             prompt, dtype, view = p, dt, vw
                             break
                 else:
-                    # If silent for >0.25s and we already have a prompt at tail, finish
-                    if raw_buf and (time.monotonic() - last_data_at) > 0.25:
-                        cleaned = clean_cli_text(raw_buf)
-                        p, dt, vw = detect_prompt(cleaned)
+                    now = time.monotonic()
+                    # If silent for >0.25s and we haven't checked since last data, check once
+                    if tail_buf and not idle_checked and (now - last_data_at) > 0.25:
+                        idle_checked = True
+                        cleaned_tail = clean_cli_text(tail_buf)
+                        p, dt, vw = detect_prompt(cleaned_tail)
                         if p is not None:
                             prompt, dtype, view = p, dt, vw
                             break
-                    time.sleep(0.03)
+                    remaining = deadline - now
+                    if remaining > 0:
+                        self.transport.wait_readable(min(remaining, 0.03))
             else:
                 timed_out = True
 
-            cleaned = clean_cli_text(raw_buf)
-            if prompt is not None:
-                self.prompt = prompt
-                if dtype != "unknown":
-                    self.device_type = dtype
-                if view != "unknown":
-                    self.view = view
+            flushed = decoder.decode(b"", final=True)
+            if flushed:
+                _append_text(flushed)
+
+            cleaned = clean_cli_text("".join(chunks))
+            self._update_prompt_state(prompt, dtype, view)
 
             body = _strip_echo_and_prompt(cleaned, command)
             errors = [m.group(0).strip() for m in COMWARE_ERROR_RE.finditer(body)]
@@ -494,14 +667,87 @@ class CLISession:
                 errors=errors,
                 needs_confirmation=needs_confirm,
                 timed_out=timed_out,
+                truncated=truncated,
             )
+
+    def read_debug_stream(
+        self,
+        duration: float,
+        max_chars: int = 512_000,
+    ) -> tuple[str, bool]:
+        """Thread-safely collect streaming console debugging output with a hard memory cap."""
+        with self._lock:
+            if not self.transport.is_connected():
+                raise TransportError(f"Session '{self.alias}' is disconnected.")
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            chunks: list[str] = []
+            total = 0
+            truncated = False
+            deadline = time.monotonic() + max(0.0, duration)
+
+            while time.monotonic() < deadline:
+                data = self.transport.read_available()
+                if data:
+                    self.last_used_at = time.monotonic()
+                    piece = decoder.decode(data, final=False)
+                    if not piece:
+                        continue
+                    if max_chars > 0:
+                        if not truncated:
+                            remain = max_chars - total
+                            if len(piece) <= remain:
+                                chunks.append(piece)
+                                total += len(piece)
+                            else:
+                                if remain > 0:
+                                    chunks.append(piece[:remain])
+                                    total += remain
+                                truncated = True
+                    else:
+                        chunks.append(piece)
+                        total += len(piece)
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        self.transport.wait_readable(min(remaining, 0.04))
+
+            flushed = decoder.decode(b"", final=True)
+            if flushed and (not max_chars or total < max_chars):
+                chunks.append(flushed)
+            self.last_used_at = time.monotonic()
+            return "".join(chunks), truncated
+
+    def abort_debugging(self, timeout: float = 6.0) -> bool:
+        """Stop Comware console debugging reliably even under heavy packet-flood output."""
+        with self._lock:
+            if not self.transport.is_connected():
+                return False
+            try:
+                # Immediately write undo commands without waiting for a quiet console window
+                self.transport.write(b"\r\nundo debugging all\r\nundo terminal debugging\r\n")
+                self._drain(0.25)
+                r1 = self.send_command("undo debugging all", timeout=timeout)
+                r2 = self.send_command("undo terminal debugging", timeout=timeout)
+                return r1.ok and r2.ok
+            except Exception:
+                return False
 
     def ensure_user_view(self) -> None:
         if self.device_type == "comware" and self.view != "user":
             self.send_command("return", timeout=5.0)
 
-    def ensure_system_view(self) -> CommandResult | None:
-        if self.device_type == "comware" and self.view != "system":
+    def ensure_system_view(self, top_level: bool = True) -> CommandResult | None:
+        if self.device_type != "comware":
+            return None
+        if self.view != "system":
+            return self.send_command("system-view", timeout=5.0)
+        if top_level and is_comware_subview(self.prompt, self.known_sysname):
+            logger.debug(
+                "Session '%s' is in subview %s; returning to top-level system-view.",
+                self.alias,
+                self.prompt,
+            )
+            self.send_command("return", timeout=5.0)
             return self.send_command("system-view", timeout=5.0)
         return None
 
@@ -521,12 +767,7 @@ class CLISession:
             cleaned, prompt, dtype, view = self._wait_for_login_or_prompt(
                 initial="", timeout=timeout
             )
-            if prompt is not None:
-                self.prompt = prompt
-                if dtype != "unknown":
-                    self.device_type = dtype
-                if view != "unknown":
-                    self.view = view
+            self._update_prompt_state(prompt, dtype, view)
             self.last_used_at = time.monotonic()
             return {
                 "alias": self.alias,
@@ -569,25 +810,88 @@ def _looks_like_ip(value: str) -> bool:
 
 
 class SessionManager:
-    """Manages active HCL device sessions with auto-resolution & idle pipe cleanup."""
+    """Manages active HCL device sessions with auto-resolution & safe idle cleanup."""
 
     def __init__(self, idle_timeout_seconds: float = 300.0) -> None:
         self._sessions: dict[str, CLISession] = {}
         self._sysname_to_device: dict[str, str] = {}
+        self._sysname_vm_uuid: dict[str, str] = {}
         self._lock = threading.RLock()
         self.idle_timeout_seconds = idle_timeout_seconds
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+
+    def _ensure_reaper_started(self) -> None:
+        if self.idle_timeout_seconds <= 0:
+            return
+        with self._lock:
+            if self._reaper_thread is not None and self._reaper_thread.is_alive():
+                return
+            self._reaper_stop.clear()
+            interval = min(60.0, max(10.0, self.idle_timeout_seconds / 3.0))
+
+            def _loop() -> None:
+                while not self._reaper_stop.wait(interval):
+                    try:
+                        if self._sessions:
+                            closed_keys = self.cleanup_idle()
+                            if closed_keys:
+                                logger.debug("Idle reaper released sessions: %s", closed_keys)
+                    except Exception as exc:
+                        logger.debug("Idle reaper error: %s", exc)
+
+            t = threading.Thread(
+                target=_loop,
+                name="hcl-mcp-idle-reaper",
+                daemon=True,
+            )
+            t.start()
+            self._reaper_thread = t
+
+    def shutdown(self) -> None:
+        """Stop the idle reaper and close all active sessions."""
+        self._reaper_stop.set()
+        self.disconnect(disconnect_all=True)
 
     def cleanup_idle(self) -> list[str]:
-        """Release idle sessions (especially Named Pipes) past idle_timeout_seconds."""
+        """Release idle sessions (especially Named Pipes) past idle_timeout_seconds.
+
+        Skips any session currently holding its command lock so long-running commands
+        or debug captures are never interrupted mid-flight.
+        """
         closed: list[str] = []
         now = time.monotonic()
         with self._lock:
-            for key, sess in list(self._sessions.items()):
-                if not sess.is_connected() or (
+            dead_sessions: set[int] = set()
+            checked: set[int] = set()
+            for sess in list(self._sessions.values()):
+                sid = id(sess)
+                if sid in checked:
+                    continue
+                checked.add(sid)
+                is_dead = not sess.is_connected()
+                is_expired = (
                     self.idle_timeout_seconds > 0
                     and (now - sess.last_used_at) > self.idle_timeout_seconds
-                ):
+                )
+                if not (is_dead or is_expired):
+                    continue
+                # Never interrupt an active command / debug capture
+                if not is_dead and not sess._lock.acquire(blocking=False):
+                    continue
+                try:
+                    if not is_dead:
+                        # Re-check under session lock in case a command just finished
+                        if (time.monotonic() - sess.last_used_at) <= self.idle_timeout_seconds:
+                            continue
                     sess.close()
+                    dead_sessions.add(sid)
+                finally:
+                    if not is_dead:
+                        sess._lock.release()
+
+            if dead_sessions:
+                for key in [k for k, v in self._sessions.items() if id(v) in dead_sessions]:
                     del self._sessions[key]
                     closed.append(key)
         return closed
@@ -601,7 +905,7 @@ class SessionManager:
                 if id(s) not in seen:
                     seen.add(id(s))
                     info = s.info()
-                    sysname = extract_sysname(s.prompt)
+                    sysname = extract_sysname(s.prompt, s.known_sysname)
                     if sysname:
                         info["sysname"] = sysname
                     result.append(info)
@@ -610,6 +914,19 @@ class SessionManager:
     def known_aliases(self) -> dict[str, str]:
         with self._lock:
             return dict(self._sysname_to_device)
+
+    def update_session_sysname(self, sess: CLISession) -> None:
+        """Refresh sysname alias mapping if a session's prompt changed (e.g. after `sysname`)."""
+        sysname = extract_sysname(sess.prompt, sess.known_sysname)
+        if not sysname:
+            return
+        sys_key = sysname.lower()
+        with self._lock:
+            self._sysname_to_device[sys_key] = sess.alias
+            if sess.vm_uuid:
+                self._sysname_vm_uuid[sys_key] = sess.vm_uuid
+            if sess.is_connected():
+                self._sessions[sys_key] = sess
 
     def get_session(self, device: str) -> CLISession | None:
         self.cleanup_idle()
@@ -620,6 +937,40 @@ class SessionManager:
                 return sess
             return None
 
+    def _transport_from_vm(
+        self,
+        matched: DiscoveredDevice,
+        timeout: float,
+    ) -> tuple[str, BaseTransport, str, str]:
+        ep = matched.console
+        if ep.transport == "telnet":
+            host, p = self._split_host_port(ep.target, 30001)
+            return (
+                matched.device_name,
+                TelnetTransport(host, p, timeout=timeout, raw_tcp=False),
+                f"telnet://{host}:{p}",
+                matched.uuid,
+            )
+        if ep.transport == "pipe":
+            return (
+                matched.device_name,
+                NamedPipeTransport(ep.target, timeout=timeout),
+                ep.target,
+                matched.uuid,
+            )
+        if ep.transport == "tcp":
+            host, p = self._split_host_port(ep.target, 2000)
+            return (
+                matched.device_name,
+                TelnetTransport(host, p, timeout=timeout, raw_tcp=True),
+                f"tcp://{host}:{p}",
+                matched.uuid,
+            )
+        raise TransportError(
+            f"VM '{matched.device_name}' ({matched.vm_name}) is running, "
+            "but has no active serial console pipe/TCP port configured."
+        )
+
     def _resolve_device(
         self,
         device: str,
@@ -628,24 +979,27 @@ class SessionManager:
         username: str,
         password: str,
         timeout: float,
-    ) -> tuple[str, BaseTransport, str]:
+        pre_resolved_vm: DiscoveredDevice | None = None,
+    ) -> tuple[str, BaseTransport, str, str | None]:
         dev_str = device.strip()
         mode = transport.strip().lower()
 
         # Explicit Windows Named Pipe path
         if dev_str.lower().startswith(PIPE_PREFIX) or mode == "pipe":
             pipe_path = dev_str
+            vm_uuid: str | None = None
             if not pipe_path.lower().startswith(PIPE_PREFIX):
-                matched = self._find_vm_by_name(dev_str)
+                matched = pre_resolved_vm or self._find_vm_by_name(dev_str)
                 if matched and matched.console.transport == "pipe":
                     pipe_path = matched.console.target
                     alias = matched.device_name
+                    vm_uuid = matched.uuid
                 else:
                     pipe_path = PIPE_PREFIX + dev_str
                     alias = dev_str
             else:
                 alias = dev_str.rsplit("\\", 1)[-1]
-            return alias, NamedPipeTransport(pipe_path, timeout=timeout), pipe_path
+            return alias, NamedPipeTransport(pipe_path, timeout=timeout), pipe_path, vm_uuid
 
         # Explicit SSH
         if mode == "ssh":
@@ -654,6 +1008,7 @@ class SessionManager:
                 dev_str,
                 SshTransport(host, p, username=username, password=password, timeout=timeout),
                 f"ssh://{host}:{p}",
+                None,
             )
 
         # Explicit Telnet or raw TCP
@@ -664,10 +1019,15 @@ class SessionManager:
                 dev_str,
                 TelnetTransport(host, p, timeout=timeout, raw_tcp=raw),
                 f"{mode}://{host}:{p}",
+                None,
             )
 
         # AUTO mode:
-        # 1) Check host:port syntax or IP address
+        # 1) Fast path if caller already resolved the running VM (avoids redundant discover_vms)
+        if pre_resolved_vm is not None:
+            return self._transport_from_vm(pre_resolved_vm, timeout=timeout)
+
+        # 2) Check host:port syntax or IP address
         if ":" in dev_str and not dev_str.startswith("\\\\"):
             host, p = self._split_host_port(dev_str, port or 23)
             if _looks_like_ip(host) or host.lower() == "localhost":
@@ -675,6 +1035,7 @@ class SessionManager:
                     dev_str,
                     TelnetTransport(host, p, timeout=timeout, raw_tcp=False),
                     f"telnet://{host}:{p}",
+                    None,
                 )
         if _looks_like_ip(dev_str):
             if username and port == 22:
@@ -682,43 +1043,39 @@ class SessionManager:
                     dev_str,
                     SshTransport(dev_str, 22, username=username, password=password, timeout=timeout),
                     f"ssh://{dev_str}:22",
+                    None,
                 )
             p = port or 23
             return (
                 dev_str,
                 TelnetTransport(dev_str, p, timeout=timeout, raw_tcp=False),
                 f"telnet://{dev_str}:{p}",
+                None,
             )
 
-        # 2) Look up running VirtualBox / HCL VM by friendly name, cached sysname alias, VM name, or UUID
-        lookup_name = self._sysname_to_device.get(dev_str.lower(), dev_str)
-        matched = self._find_vm_by_name(lookup_name)
+        # 3) Look up running VirtualBox / HCL VM by friendly name, validated sysname alias, VM name, or UUID
+        dev_low = dev_str.lower()
+        with self._lock:
+            cached_alias = self._sysname_to_device.get(dev_low)
+            cached_uuid = self._sysname_vm_uuid.get(dev_low)
+
+        matched: DiscoveredDevice | None = None
+        if cached_alias:
+            if cached_uuid:
+                # Verify the VM bound to this sysname is still running (prevents stale routing after topology switch)
+                matched = self._find_vm_by_name(cached_uuid)
+                if matched is None:
+                    with self._lock:
+                        self._sysname_to_device.pop(dev_low, None)
+                        self._sysname_vm_uuid.pop(dev_low, None)
+            else:
+                matched = self._find_vm_by_name(cached_alias)
+
+        if matched is None:
+            matched = self._find_vm_by_name(dev_str)
+
         if matched is not None:
-            ep = matched.console
-            if ep.transport == "telnet":
-                host, p = self._split_host_port(ep.target, 30001)
-                return (
-                    matched.device_name,
-                    TelnetTransport(host, p, timeout=timeout, raw_tcp=False),
-                    f"telnet://{host}:{p}",
-                )
-            if ep.transport == "pipe":
-                return (
-                    matched.device_name,
-                    NamedPipeTransport(ep.target, timeout=timeout),
-                    ep.target,
-                )
-            if ep.transport == "tcp":
-                host, p = self._split_host_port(ep.target, 2000)
-                return (
-                    matched.device_name,
-                    TelnetTransport(host, p, timeout=timeout, raw_tcp=True),
-                    f"tcp://{host}:{p}",
-                )
-            raise TransportError(
-                f"VM '{matched.device_name}' ({matched.vm_name}) is running, "
-                "but has no active serial console pipe/TCP port configured."
-            )
+            return self._transport_from_vm(matched, timeout=timeout)
 
         raise TransportError(
             f"Could not resolve device '{device}'. No running HCL/VirtualBox VM matched "
@@ -769,6 +1126,7 @@ class SessionManager:
         password: str = "",
         timeout: float = 10.0,
         disable_paging: bool = True,
+        pre_resolved_vm: DiscoveredDevice | None = None,
     ) -> dict[str, Any]:
         self.cleanup_idle()
         key = device.strip().lower()
@@ -779,13 +1137,14 @@ class SessionManager:
                 info["reused"] = True
                 return info
 
-        alias, tr, target_desc = self._resolve_device(
+        alias, tr, target_desc, vm_uuid = self._resolve_device(
             device=device,
             transport=transport,
             port=port,
             username=username,
             password=password,
             timeout=timeout,
+            pre_resolved_vm=pre_resolved_vm,
         )
 
         # Also check if already connected under resolved alias
@@ -803,17 +1162,37 @@ class SessionManager:
             target_desc=target_desc,
             username=username,
             password=password,
+            vm_uuid=vm_uuid,
         )
-        info = session.connect(timeout=timeout, disable_paging=disable_paging)
-        sysname = extract_sysname(session.prompt)
+        try:
+            info = session.connect(timeout=timeout, disable_paging=disable_paging)
+        except Exception:
+            session.close()
+            if vm_uuid:
+                invalidate_vm_cache()
+            raise
+
+        sysname = extract_sysname(session.prompt, session.known_sysname)
         with self._lock:
+            # Double-check under lock to prevent leaking a duplicate session on concurrent connect()
+            raced = self._sessions.get(alias_key) or self._sessions.get(key)
+            if raced is not None and raced.is_connected():
+                session.close()
+                raced_info = raced.info()
+                raced_info["reused"] = True
+                return raced_info
+
             self._sessions[alias_key] = session
             if key != alias_key:
                 self._sessions[key] = session
             if sysname:
-                self._sysname_to_device[sysname.lower()] = alias
-                self._sessions[sysname.lower()] = session
+                sys_low = sysname.lower()
+                self._sysname_to_device[sys_low] = alias
+                if vm_uuid:
+                    self._sysname_vm_uuid[sys_low] = vm_uuid
+                self._sessions[sys_low] = session
                 info["sysname"] = sysname
+        self._ensure_reaper_started()
         info["reused"] = False
         return info
 
@@ -825,6 +1204,7 @@ class SessionManager:
         username: str = "",
         password: str = "",
         timeout: float = 10.0,
+        pre_resolved_vm: DiscoveredDevice | None = None,
     ) -> CLISession:
         sess = self.get_session(device)
         if sess is not None:
@@ -836,6 +1216,7 @@ class SessionManager:
             username=username,
             password=password,
             timeout=timeout,
+            pre_resolved_vm=pre_resolved_vm,
         )
         sess = self.get_session(device)
         if sess is None:

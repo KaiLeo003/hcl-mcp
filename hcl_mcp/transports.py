@@ -9,9 +9,15 @@ Supports:
 from __future__ import annotations
 
 import abc
+import importlib.util
+import select
 import socket
 import time
 from typing import Any
+
+from .logging_utils import get_logger
+
+logger = get_logger(__name__)
 
 try:
     import pywintypes
@@ -22,12 +28,28 @@ try:
 except ImportError:
     HAS_PYWIN32 = False
 
-try:
-    import paramiko
+HAS_PARAMIKO = importlib.util.find_spec("paramiko") is not None
+_paramiko_mod: Any = None
 
-    HAS_PARAMIKO = True
-except ImportError:
-    HAS_PARAMIKO = False
+
+def _load_paramiko() -> Any:
+    """Import paramiko lazily on first SSH use to avoid ~10 MB idle RAM overhead."""
+    global _paramiko_mod, HAS_PARAMIKO
+    if _paramiko_mod is not None:
+        return _paramiko_mod
+    try:
+        import paramiko as _pm
+
+        _paramiko_mod = _pm
+        HAS_PARAMIKO = True
+        return _pm
+    except Exception as exc:
+        HAS_PARAMIKO = False
+        raise TransportError(
+            f"paramiko is required for SSH connections and could not be imported ({exc}). "
+            "Install it with: pip install paramiko "
+            "(or connect using Named Pipe / Telnet transport)."
+        ) from exc
 
 
 # Telnet RFC 854 constants
@@ -77,6 +99,12 @@ class BaseTransport(abc.ABC):
     @abc.abstractmethod
     def is_connected(self) -> bool:
         ...
+
+    def wait_readable(self, timeout: float = 0.03) -> bool:
+        """Wait up to `timeout` seconds for incoming data (returns True if data may be ready)."""
+        if timeout > 0:
+            time.sleep(min(timeout, 0.02))
+        return True
 
 
 class NamedPipeTransport(BaseTransport):
@@ -154,8 +182,19 @@ class NamedPipeTransport(BaseTransport):
     def write(self, data: bytes) -> None:
         if self._handle is None:
             raise TransportError("Named pipe is not connected.")
+        if not data:
+            return
         try:
-            win32file.WriteFile(self._handle, data)
+            view = memoryview(data)
+            written = 0
+            total = len(data)
+            while written < total:
+                _, n = win32file.WriteFile(self._handle, view[written:])
+                if n <= 0:
+                    raise TransportError(
+                        f"Named pipe '{self.pipe_path}' write stalled."
+                    )
+                written += n
         except pywintypes.error as exc:
             if exc.winerror in (109, 232, 233):
                 self.close()
@@ -163,6 +202,19 @@ class NamedPipeTransport(BaseTransport):
                     f"Named pipe '{self.pipe_path}' was closed by the VM."
                 ) from exc
             raise TransportError(f"Pipe write error: {exc}") from exc
+
+    def wait_readable(self, timeout: float = 0.03) -> bool:
+        if self._handle is None:
+            return False
+        try:
+            _, avail, _ = win32pipe.PeekNamedPipe(self._handle, 0)
+            if avail > 0:
+                return True
+        except pywintypes.error:
+            return True
+        if timeout > 0:
+            time.sleep(min(timeout, 0.015))
+        return False
 
     def close(self) -> None:
         if self._handle is not None:
@@ -207,8 +259,33 @@ class TelnetTransport(BaseTransport):
                 f"Failed to connect to {self.host}:{self.port} ({self.transport_name}): {exc}"
             ) from exc
 
+    def _sendall_nonblocking(self, data: bytes, timeout: float = 5.0) -> None:
+        """Reliably write all bytes to a non-blocking socket without failing on BlockingIOError."""
+        if self._sock is None:
+            raise TransportError("Socket is not connected.")
+        if not data:
+            return
+        view = memoryview(data)
+        sent = 0
+        total = len(data)
+        deadline = time.monotonic() + max(timeout, 0.1)
+        while sent < total:
+            try:
+                n = self._sock.send(view[sent:])
+                if n <= 0:
+                    raise OSError("Socket connection broken during send.")
+                sent += n
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise OSError("Timed out waiting for socket send buffer.")
+                _, writable, _ = select.select([], [self._sock], [], min(remaining, 0.2))
+                if not writable:
+                    continue
+
     def _filter_telnet(self, raw: bytes) -> bytes:
-        if self.raw_tcp:
+        # Fast path: >99% of Comware output contains no IAC (0xFF) bytes
+        if self.raw_tcp or (self._iac_state == 0 and IAC not in raw):
             return raw
         out = bytearray()
         reply = bytearray()
@@ -260,7 +337,7 @@ class TelnetTransport(BaseTransport):
 
         if reply and self._sock is not None:
             try:
-                self._sock.sendall(bytes(reply))
+                self._sendall_nonblocking(bytes(reply), timeout=2.0)
             except OSError:
                 pass
         return bytes(out)
@@ -286,13 +363,22 @@ class TelnetTransport(BaseTransport):
         if self._sock is None:
             raise TransportError("Socket is not connected.")
         try:
-            if not self.raw_tcp:
+            if not self.raw_tcp and b"\xff" in data:
                 # Escape 0xFF as IAC IAC
                 data = data.replace(b"\xff", b"\xff\xff")
-            self._sock.sendall(data)
+            self._sendall_nonblocking(data, timeout=max(self.timeout, 5.0))
         except OSError as exc:
             self.close()
             raise TransportError(f"Socket write error: {exc}") from exc
+
+    def wait_readable(self, timeout: float = 0.03) -> bool:
+        if self._sock is None:
+            return False
+        try:
+            readable, _, _ = select.select([self._sock], [], [], max(timeout, 0.0))
+            return bool(readable)
+        except OSError:
+            return True
 
     def close(self) -> None:
         if self._sock is not None:
@@ -307,9 +393,17 @@ class TelnetTransport(BaseTransport):
 
 
 class SshTransport(BaseTransport):
-    """SSH interactive shell transport via Paramiko (H3C Comware compatible)."""
+    """SSH interactive shell transport via Paramiko (with legacy H3C Comware fallback)."""
 
     transport_name = "ssh"
+    _ALGO_ERR_KEYWORDS = (
+        "incompatible ssh peer",
+        "no acceptable",
+        "unable to agree",
+        "key exchange",
+        "host key",
+        "no matching",
+    )
 
     def __init__(
         self,
@@ -318,41 +412,89 @@ class SshTransport(BaseTransport):
         username: str = "admin",
         password: str = "",
         timeout: float = 10.0,
+        legacy_algorithms: bool = False,
     ) -> None:
         self.host = host
         self.port = port
         self.username = username
         self.password = password
         self.timeout = timeout
+        self.legacy_algorithms = legacy_algorithms
         self._client: Any = None
         self._channel: Any = None
 
-    def connect(self) -> None:
-        if not HAS_PARAMIKO:
-            raise TransportError(
-                "paramiko is not installed. Install it with: pip install paramiko "
-                "(or connect using Named Pipe / Telnet transport)."
-            )
-        if self._channel is not None:
-            return
+    @staticmethod
+    def _paramiko_supports_legacy_sha1(paramiko: Any) -> bool:
+        t_cls = getattr(paramiko, "Transport", None)
+        if t_cls is None:
+            return False
+        kex_info = getattr(t_cls, "_kex_info", {})
+        key_info = getattr(t_cls, "_key_info", {})
+        return ("diffie-hellman-group14-sha1" in kex_info) or ("ssh-rsa" in key_info)
+
+    def _connect_once(self, paramiko: Any, allow_legacy: bool) -> tuple[Any, Any]:
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        kwargs: dict[str, Any] = {
+            "hostname": self.host,
+            "port": self.port,
+            "username": self.username,
+            "password": self.password,
+            "timeout": self.timeout,
+            "look_for_keys": False,
+            "allow_agent": False,
+        }
+        if allow_legacy:
+            # Re-enable older algorithms on Paramiko 3.x / 4.x (e.g. ssh-rsa / sha1 KEX)
+            kwargs["disabled_algorithms"] = {
+                "pubkeys": [],
+                "keys": [],
+                "kex": [],
+                "ciphers": [],
+            }
         try:
-            client.connect(
-                hostname=self.host,
-                port=self.port,
-                username=self.username,
-                password=self.password,
-                timeout=self.timeout,
-                look_for_keys=False,
-                allow_agent=False,
-            )
+            client.connect(**kwargs)
             channel = client.invoke_shell(term="vt100", width=200, height=50)
             channel.settimeout(0.0)
+            return client, channel
+        except Exception:
+            client.close()
+            raise
+
+    def connect(self) -> None:
+        if self._channel is not None:
+            return
+        paramiko = _load_paramiko()
+        try:
+            client, channel = self._connect_once(paramiko, allow_legacy=self.legacy_algorithms)
             self._client = client
             self._channel = channel
+            return
         except Exception as exc:
-            client.close()
+            msg_low = str(exc).lower()
+            is_algo_err = any(kw in msg_low for kw in self._ALGO_ERR_KEYWORDS)
+            if is_algo_err and not self.legacy_algorithms:
+                if self._paramiko_supports_legacy_sha1(paramiko):
+                    logger.info(
+                        "SSH algorithm negotiation failed for %s:%s; retrying with legacy algorithms enabled.",
+                        self.host,
+                        self.port,
+                    )
+                    try:
+                        client, channel = self._connect_once(paramiko, allow_legacy=True)
+                        self._client = client
+                        self._channel = channel
+                        return
+                    except Exception as retry_exc:
+                        exc = retry_exc
+                else:
+                    ver = getattr(paramiko, "__version__", "unknown")
+                    raise TransportError(
+                        f"SSH algorithm negotiation to {self.username}@{self.host}:{self.port} failed ({exc}). "
+                        f"Installed paramiko {ver} removed legacy SHA-1 / ssh-rsa algorithms used by older H3C Comware images. "
+                        "Either enable SHA-256 SSH algorithms on Comware, install 'paramiko<4', "
+                        "or connect via HCL local Telnet relay / Named Pipe."
+                    ) from exc
             raise TransportError(
                 f"SSH connection to {self.username}@{self.host}:{self.port} failed: {exc}"
             ) from exc
@@ -396,6 +538,15 @@ class SshTransport(BaseTransport):
 
     def is_connected(self) -> bool:
         return self._channel is not None and not self._channel.closed
+
+    def wait_readable(self, timeout: float = 0.03) -> bool:
+        if self._channel is None:
+            return False
+        if self._channel.closed or self._channel.recv_ready():
+            return True
+        if timeout > 0:
+            time.sleep(min(timeout, 0.015))
+        return bool(self._channel and (self._channel.closed or self._channel.recv_ready()))
 
 
 def available_transports() -> dict[str, bool]:

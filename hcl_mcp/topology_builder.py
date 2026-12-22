@@ -2,17 +2,44 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .discovery import SECTION_RE, find_hcl_projects_dir, parse_net_text
+from .logging_utils import get_logger
+
+logger = get_logger(__name__)
+
+_HCL_PORT_ALREADY_RE = re.compile(r"^(?:GE|XGE|FGE|Ser|M-GE)_\d+/\d+$")
+_GE3_PORT_RE = re.compile(r"^(?:gigabitethernet|ge|g)(\d+)/(\d+)/(\d+)$")
+_GE2_PORT_RE = re.compile(r"^(?:gigabitethernet|ge|g)(\d+)/(\d+)$")
+_XGE_PORT_RE = re.compile(r"^(?:tengigabitethernet|xge)(\d+)/(\d+)(?:/(\d+))?$")
+_SER_PORT_RE = re.compile(r"^(?:serial|ser|s)(\d+)/(\d+)$")
+_SLUG_INVALID_RE = re.compile(r"[^A-Za-z0-9_\-]+")
+
+_ARCHIVE_LOCKS_GUARD = threading.Lock()
+_ARCHIVE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_archive_lock(archive_path: Path) -> threading.RLock:
+    """Return a per-archive reentrant lock to prevent concurrent `.hcl` lost-update races."""
+    key = str(archive_path.resolve()).lower()
+    with _ARCHIVE_LOCKS_GUARD:
+        lock = _ARCHIVE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ARCHIVE_LOCKS[key] = lock
+        return lock
 
 
 @dataclass(frozen=True)
@@ -148,12 +175,12 @@ def normalize_hcl_port(port: str, template: DeviceSpecTemplate) -> str:
     if not p:
         return ""
     # Already HCL style like GE_0/0 or Ser_1/0
-    if re.match(r"^(?:GE|XGE|FGE|Ser|M-GE)_\d+/\d+$", p):
+    if _HCL_PORT_ALREADY_RE.match(p):
         return p
 
     low = p.lower().replace("-", "").replace("_", "")
     # Match GigabitEthernet1/0/24 or GE1/0/24 (S6850 Comware style -> HCL .net GE_0/24)
-    m3 = re.match(r"^(?:gigabitethernet|ge|g)(\d+)/(\d+)/(\d+)$", low)
+    m3 = _GE3_PORT_RE.match(low)
     if m3:
         if template.net_model == "S6850":
             return f"GE_0/{int(m3.group(3))}"
@@ -162,18 +189,18 @@ def normalize_hcl_port(port: str, template: DeviceSpecTemplate) -> str:
         return f"GE_{int(m3.group(2))}/{int(m3.group(3))}"
 
     # Match GE0/0, g0/0, GigabitEthernet0/0
-    m2 = re.match(r"^(?:gigabitethernet|ge|g)(\d+)/(\d+)$", low)
+    m2 = _GE2_PORT_RE.match(low)
     if m2:
         return f"GE_{int(m2.group(1))}/{int(m2.group(2))}"
 
     # Match Ten-GigabitEthernet / XGE
-    mx = re.match(r"^(?:tengigabitethernet|xge)(\d+)/(\d+)(?:/(\d+))?$", low)
+    mx = _XGE_PORT_RE.match(low)
     if mx:
         idx = mx.group(3) if mx.group(3) is not None else mx.group(2)
         return f"XGE_0/{int(idx)}"
 
     # Match Serial1/0, Ser1/0, s1/0
-    ms = re.match(r"^(?:serial|ser|s)(\d+)/(\d+)$", low)
+    ms = _SER_PORT_RE.match(low)
     if ms:
         return f"Ser_{int(ms.group(1))}/{int(ms.group(2))}"
 
@@ -181,7 +208,7 @@ def normalize_hcl_port(port: str, template: DeviceSpecTemplate) -> str:
 
 
 def _sanitize_slug(name: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9_\-]+", "_", name.strip()).strip("_")
+    slug = _SLUG_INVALID_RE.sub("_", name.strip()).strip("_")
     if not slug:
         h = hashlib.sha1(name.encode("utf-8", errors="ignore")).hexdigest()[:10]
         slug = f"hcl_{h}"
@@ -190,7 +217,10 @@ def _sanitize_slug(name: str) -> str:
 
 def _make_bridge_mac(project_slug: str, device_id: int) -> str:
     digest = hashlib.md5(f"{project_slug}:{device_id}".encode("utf-8")).digest()
-    return f"72-{digest[0]:02x}-{digest[1]:02x}-{digest[2]:02x}-{device_id:02x}-00"
+    hi = (device_id >> 8) & 0xFF
+    lo = device_id & 0xFF
+    b2 = digest[2] ^ hi
+    return f"72-{digest[0]:02x}-{digest[1]:02x}-{b2:02x}-{lo:02x}-00"
 
 
 @dataclass
@@ -354,6 +384,101 @@ def _write_zip_atomic(archive_path: Path, entries: dict[str, bytes]) -> None:
         raise
 
 
+def _rewrite_zip_streaming_atomic(
+    archive_path: Path,
+    overrides: dict[str, bytes],
+    deletes: set[str] | None = None,
+) -> list[str]:
+    """Atomically rewrite an existing `.hcl` zip, streaming untouched members in 64 KB chunks."""
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{archive_path.stem}_",
+        suffix=".hcl.tmp",
+        dir=str(archive_path.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    delete_set = deletes or set()
+    final_names: list[str] = []
+    written_overrides: set[str] = set()
+    try:
+        with (
+            zipfile.ZipFile(archive_path, "r") as zin,
+            zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout,
+        ):
+            for info in zin.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                if name in overrides:
+                    zout.writestr(name, overrides[name])
+                    written_overrides.add(name)
+                    final_names.append(name)
+                elif name in delete_set:
+                    continue
+                else:
+                    dest_info = zipfile.ZipInfo(filename=name, date_time=info.date_time)
+                    dest_info.compress_type = info.compress_type
+                    dest_info.external_attr = info.external_attr
+                    with zin.open(info, "r") as src, zout.open(dest_info, "w") as dst:
+                        shutil.copyfileobj(src, dst, length=65536)
+                    final_names.append(name)
+
+            for name, data in overrides.items():
+                if name not in written_overrides:
+                    zout.writestr(name, data)
+                    final_names.append(name)
+        os.replace(tmp_path, archive_path)
+        return final_names
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def diff_config_texts(
+    left_text: str,
+    right_text: str,
+    left_label: str = "saved.cfg",
+    right_label: str = "running.cfg",
+    context_lines: int = 3,
+    ignore_whitespace_lines: bool = True,
+) -> dict[str, Any]:
+    """Compute a concise unified diff between two Comware configuration texts."""
+    def _prep(raw: str) -> list[str]:
+        lines = raw.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+        if ignore_whitespace_lines:
+            lines = [ln.rstrip() for ln in lines if ln.strip()]
+        else:
+            lines = [ln.rstrip() for ln in lines]
+        return lines
+
+    left_lines = _prep(left_text)
+    right_lines = _prep(right_text)
+    diff_lines = list(
+        difflib.unified_diff(
+            left_lines,
+            right_lines,
+            fromfile=left_label,
+            tofile=right_label,
+            lineterm="",
+            n=max(0, int(context_lines)),
+        )
+    )
+    added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    return {
+        "has_diff": bool(diff_lines),
+        "added_lines": added,
+        "removed_lines": removed,
+        "left_line_count": len(left_lines),
+        "right_line_count": len(right_lines),
+        "unified_diff": "\n".join(diff_lines),
+    }
+
+
 def resolve_hcl_archive_path(hcl_path: str) -> Path:
     """Resolve an explicit `.hcl` path or bare project name to an existing `.hcl` file."""
     raw = hcl_path.strip()
@@ -483,18 +608,24 @@ def _patch_net_text(
     net_text: str,
     new_links_for_existing: dict[str, list[tuple[str, str]]],
     new_devices: list[PlannedDevice],
+    removed_devices: set[str] | None = None,
+    removed_ports_by_dev: dict[str, set[str]] | None = None,
 ) -> str:
-    """Insert new link lines into existing device blocks and append new device blocks."""
+    """Patch an HCL `.net` file in-place: remove devices/links, insert new links, and append devices."""
     lines = net_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
     out: list[str] = []
     current_dev: str | None = None
+    skip_current_dev = False
     in_vbox = False
     pending_inserted: set[str] = set()
     devices_inserted = False
+    rm_devs = removed_devices or set()
+    rm_ports = removed_ports_by_dev or {}
 
     def _flush_pending_links() -> None:
         if (
-            current_dev is not None
+            not skip_current_dev
+            and current_dev is not None
             and current_dev in new_links_for_existing
             and current_dev not in pending_inserted
         ):
@@ -510,11 +641,16 @@ def _patch_net_text(
             header = sec_match.group(1).strip()
             parts = header.split(None, 1)
             current_dev = parts[1].strip() if len(parts) == 2 else parts[0].strip()
+            if current_dev in rm_devs:
+                skip_current_dev = True
+                continue
+            skip_current_dev = False
             out.append(raw_line)
             continue
 
         if stripped.startswith("[") and not stripped.startswith("[["):
             _flush_pending_links()
+            skip_current_dev = False
             if in_vbox and new_devices and not devices_inserted:
                 for ndev in new_devices:
                     out.extend(_render_device_net_block(ndev))
@@ -524,14 +660,19 @@ def _patch_net_text(
             out.append(raw_line)
             continue
 
-        if (
-            current_dev is not None
-            and current_dev in new_links_for_existing
-            and current_dev not in pending_inserted
-            and "=" in stripped
-        ):
+        if skip_current_dev:
+            continue
+
+        if current_dev is not None and "=" in stripped:
             key = stripped.split("=", 1)[0].strip().lower()
-            if key in ("symbol", "x", "y", "z"):
+            dev_rm_ports = rm_ports.get(current_dev)
+            if dev_rm_ports and key in dev_rm_ports:
+                continue
+            if (
+                current_dev in new_links_for_existing
+                and current_dev not in pending_inserted
+                and key in ("symbol", "x", "y", "z")
+            ):
                 _flush_pending_links()
 
         out.append(raw_line)
@@ -783,7 +924,8 @@ def build_hcl_topology(
 
     written_archive: Path | None = None
     if export_hcl_archive:
-        _write_zip_atomic(archive_path, archive_entries)
+        with _get_archive_lock(archive_path):
+            _write_zip_atomic(archive_path, archive_entries)
         written_archive = archive_path
 
     net_file: Path | None = None
@@ -841,13 +983,16 @@ def update_hcl_topology(
     config_mode: str = "replace",
     add_devices: list[dict[str, Any]] | None = None,
     add_links: list[Any] | None = None,
+    remove_devices: list[str] | None = None,
+    remove_links: list[Any] | None = None,
     description: str | None = None,
+    base_configs: dict[str, str | list[str]] | None = None,
 ) -> dict[str, Any]:
     """Update an existing `.hcl` archive in-place without creating extra files or folders.
 
-    Preserves all untouched entries inside the `.hcl` file and atomically updates device
-    configurations (`DeviceConfig/<name>.cfg`), newly added devices/links, and metadata
-    inside that same `.hcl` file.
+    Preserves all untouched entries inside the `.hcl` file (streamed in chunks without loading
+    large binary files into RAM) and atomically updates device configurations, added/removed
+    devices & links, and metadata under a per-archive lock.
 
     Args:
         hcl_path: Path to an existing `.hcl` archive (or bare project name/slug in HCL projects dir).
@@ -856,317 +1001,534 @@ def update_hcl_topology(
             'append' (append new config stanzas into the device's existing `.cfg` before `return`).
         add_devices: Optional list of new device specs (same format as `build_hcl_topology`).
         add_links: Optional list of new links connecting existing and/or newly added devices.
+        remove_devices: Optional list of existing device names to delete (also cleans peer links & `.cfg`).
+        remove_links: Optional list of existing links to disconnect (same formats as `add_links`, or `["R1", "R2"]`).
         description: Optional updated project description for `project.json` and `README.md`.
+        base_configs: Optional replace-mode configs applied first before `configs` (enables single
+            atomic write when combining live config sync with `config_mode='append'`).
     """
     mode = config_mode.strip().lower()
     if mode not in ("replace", "append"):
         raise ValueError("config_mode must be 'replace' or 'append'.")
 
-    if not configs and not add_devices and not add_links and description is None:
+    if (
+        not configs
+        and not base_configs
+        and not add_devices
+        and not add_links
+        and not remove_devices
+        and not remove_links
+        and description is None
+    ):
         raise ValueError(
-            "Nothing to update: provide at least one of configs, add_devices, add_links, or description."
+            "Nothing to update: provide at least one of configs, add_devices, add_links, "
+            "remove_devices, remove_links, or description."
         )
 
     archive_path = resolve_hcl_archive_path(hcl_path)
 
-    with zipfile.ZipFile(archive_path, "r") as zf:
-        entries: dict[str, bytes] = {
-            info.filename: zf.read(info.filename)
-            for info in zf.infolist()
-            if not info.is_dir()
-        }
+    with _get_archive_lock(archive_path):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            existing_names_list = [
+                info.filename for info in zf.infolist() if not info.is_dir()
+            ]
+            existing_member_set = set(existing_names_list)
 
-    net_members = [n for n in entries if n.lower().endswith(".net")]
-    if not net_members:
-        raise ValueError(f"Invalid `.hcl` archive (missing `.net` file): {archive_path}")
-    net_member = net_members[0]
-    parent_posix = PurePosixPath(net_member.replace("\\", "/")).parent
-    zip_prefix = "" if str(parent_posix) in ("", ".") else f"{parent_posix.as_posix()}/"
-    slug = PurePosixPath(net_member.replace("\\", "/")).stem
+            net_members = [n for n in existing_names_list if n.lower().endswith(".net")]
+            if not net_members:
+                raise ValueError(f"Invalid `.hcl` archive (missing `.net` file): {archive_path}")
+            net_member = net_members[0]
+            parent_posix = PurePosixPath(net_member.replace("\\", "/")).parent
+            zip_prefix = "" if str(parent_posix) in ("", ".") else f"{parent_posix.as_posix()}/"
+            slug = PurePosixPath(net_member.replace("\\", "/")).stem
 
-    net_text = entries[net_member].decode("utf-8", errors="replace")
-    topo = parse_net_text(net_text, str(archive_path), slug)
-    coords = _parse_net_device_coords(net_text)
+            net_text = zf.read(net_member).decode("utf-8", errors="replace")
+            topo = parse_net_text(net_text, str(archive_path), slug)
+            coords = _parse_net_device_coords(net_text)
 
-    # Load or initialize project.json
-    pj_members = [n for n in entries if n.replace("\\", "/").lower() == f"{zip_prefix.lower()}project.json"]
-    if not pj_members:
-        pj_members = [n for n in entries if n.lower().endswith("project.json")]
-    pj_member = pj_members[0] if pj_members else f"{zip_prefix}project.json"
-    if pj_member in entries:
-        project_json: dict[str, Any] = json.loads(
-            entries[pj_member].decode("utf-8", errors="replace")
-        )
-    else:
-        project_json = {
-            "projectInfo": {
-                "name": slug,
-                "path": slug,
-                "visibility": "2",
-                "introduction": "",
-                "label": ["hcl-mcp"],
-            },
-            "deviceInfoList": [],
-        }
-
-    pinfo = project_json.setdefault("projectInfo", {})
-    dev_info_list: list[dict[str, Any]] = project_json.setdefault("deviceInfoList", [])
-    dev_info_by_lower: dict[str, dict[str, Any]] = {
-        str(item.get("resourceName", "")).lower(): item
-        for item in dev_info_list
-        if isinstance(item, dict) and item.get("resourceName")
-    }
-
-    # Build unified device map from existing `.net`
-    by_name: dict[str, PlannedDevice] = {}
-    existing_names: set[str] = set()
-    max_device_id = 0
-    for td in topo.devices:
-        did = td.device_id or 0
-        if did > max_device_id:
-            max_device_id = did
-        cx, cy, cz = coords.get(td.name, (0.0, 0.0, 5.0))
-        pdev = PlannedDevice(
-            name=td.name,
-            template=_fallback_template(td.model),
-            device_id=did,
-            bridge_mac=td.bridge_mac,
-            x=cx,
-            y=cy,
-            z=cz,
-            links=dict(td.links),
-        )
-        by_name[td.name] = pdev
-        existing_names.add(td.name)
-
-    # 1. Plan any newly added devices
-    added_devices: list[PlannedDevice] = []
-    layer_y = {0: -200.0, 1: -10.0, 2: 180.0}
-    spacing_x = 210.0
-    if add_devices:
-        existing_lower = {n.lower() for n in by_name}
-        next_id = max_device_id + 1
-        for idx, spec in enumerate(add_devices, start=1):
-            name = str(spec.get("name", "")).strip()
-            if not name:
-                raise ValueError(f"New device #{idx} is missing a 'name'.")
-            if name.lower() in existing_lower:
-                raise ValueError(f"Device '{name}' already exists in {archive_path.name}.")
-            model = str(spec.get("model", "MSR36-20")).strip()
-            tmpl = resolve_device_template(model)
-
-            if "x" in spec and spec["x"] is not None:
-                x = float(spec["x"])
+            # Load or initialize project.json
+            pj_members = [
+                n
+                for n in existing_names_list
+                if n.replace("\\", "/").lower() == f"{zip_prefix.lower()}project.json"
+            ]
+            if not pj_members:
+                pj_members = [n for n in existing_names_list if n.lower().endswith("project.json")]
+            pj_member = pj_members[0] if pj_members else f"{zip_prefix}project.json"
+            if pj_member in existing_member_set:
+                project_json: dict[str, Any] = json.loads(
+                    zf.read(pj_member).decode("utf-8", errors="replace")
+                )
             else:
-                target_y = float(spec["y"]) if "y" in spec and spec["y"] is not None else layer_y[tmpl.layer]
-                same_row_xs = [
-                    d.x for d in by_name.values() if abs(d.y - target_y) <= 60.0
-                ]
-                x = round((max(same_row_xs) + spacing_x) if same_row_xs else 0.0, 1)
-
-            y = float(spec["y"]) if "y" in spec and spec["y"] is not None else layer_y[tmpl.layer]
-
-            pdev = PlannedDevice(
-                name=name,
-                template=tmpl,
-                device_id=next_id,
-                bridge_mac=_make_bridge_mac(slug, next_id),
-                x=x,
-                y=y,
-            )
-            next_id += 1
-            by_name[name] = pdev
-            existing_lower.add(name.lower())
-            added_devices.append(pdev)
-
-    # 2. Plan any newly added links
-    added_links: list[dict[str, str]] = []
-    new_links_for_existing: dict[str, list[tuple[str, str]]] = {}
-    if add_links:
-        lower_to_canon = {n.lower(): n for n in by_name}
-
-        def _canon_dev(raw_name: str) -> str:
-            if raw_name in by_name:
-                return raw_name
-            low = raw_name.lower()
-            if low in lower_to_canon:
-                return lower_to_canon[low]
-            raise ValueError(
-                f"Link references unknown device '{raw_name}'. "
-                f"Known devices: {', '.join(by_name)}."
-            )
-
-        for raw_link in add_links:
-            if isinstance(raw_link, (list, tuple)) and len(raw_link) == 2:
-                d1, p1 = _parse_endpoint(str(raw_link[0]))
-                d2, p2 = _parse_endpoint(str(raw_link[1]))
-            elif isinstance(raw_link, dict):
-                if "from_device" in raw_link and "to_device" in raw_link:
-                    d1 = str(raw_link["from_device"]).strip()
-                    p1 = str(raw_link.get("from_port") or "").strip() or None
-                    d2 = str(raw_link["to_device"]).strip()
-                    p2 = str(raw_link.get("to_port") or "").strip() or None
-                elif "from" in raw_link and "to" in raw_link:
-                    d1, p1 = _parse_endpoint(str(raw_link["from"]))
-                    d2, p2 = _parse_endpoint(str(raw_link["to"]))
-                else:
-                    raise ValueError(f"Invalid link specification: {raw_link}")
-            else:
-                raise ValueError(f"Unsupported link format: {raw_link}")
-
-            c1, c2 = _canon_dev(d1), _canon_dev(d2)
-            if c1 == c2:
-                raise ValueError(f"Self-loop link on device '{c1}' is not supported.")
-
-            dev1, dev2 = by_name[c1], by_name[c2]
-            port1 = normalize_hcl_port(p1, dev1.template) if p1 else _next_free_port(dev1)
-            port2 = normalize_hcl_port(p2, dev2.template) if p2 else _next_free_port(dev2)
-
-            if port1 in dev1.links:
-                raise ValueError(
-                    f"Port conflict: {dev1.name} {port1} is already connected to {dev1.links[port1]}."
-                )
-            if port2 in dev2.links:
-                raise ValueError(
-                    f"Port conflict: {dev2.name} {port2} is already connected to {dev2.links[port2]}."
-                )
-
-            dev1.links[port1] = f"{dev2.name} {port2}"
-            dev2.links[port2] = f"{dev1.name} {port1}"
-            if dev1.name in existing_names:
-                new_links_for_existing.setdefault(dev1.name, []).append(
-                    (port1, f"{dev2.name} {port2}")
-                )
-            if dev2.name in existing_names:
-                new_links_for_existing.setdefault(dev2.name, []).append(
-                    (port2, f"{dev1.name} {port1}")
-                )
-            added_links.append(
-                {
-                    "from_device": dev1.name,
-                    "from_port": port1,
-                    "to_device": dev2.name,
-                    "to_port": port2,
+                project_json = {
+                    "projectInfo": {
+                        "name": slug,
+                        "path": slug,
+                        "visibility": "2",
+                        "introduction": "",
+                        "label": ["hcl-mcp"],
+                    },
+                    "deviceInfoList": [],
                 }
-            )
 
-    # 3. Resolve and apply device configs inside the archive
-    cfg_map = _resolve_config_keys(configs, list(by_name.keys()))
-    lower_entry_map = {k.replace("\\", "/").lower(): k for k in entries}
-    pj_dirty = False
-
-    def _cfg_zip_key(dev_name: str) -> str:
-        item = dev_info_by_lower.get(dev_name.lower())
-        if item and item.get("configPath"):
-            rel = str(item["configPath"]).replace("\\", "/").lstrip("/")
-            cand = f"{zip_prefix}{rel}" if not rel.lower().startswith(zip_prefix.lower()) else rel
-            if cand.lower() in lower_entry_map:
-                return lower_entry_map[cand.lower()]
-            return cand
-        default_key = f"{zip_prefix}DeviceConfig/{dev_name}.cfg"
-        if default_key.lower() in lower_entry_map:
-            return lower_entry_map[default_key.lower()]
-        return default_key
-
-    # Ensure newly added devices get default configs + project.json entries
-    for ndev in added_devices:
-        cfg_key = f"{zip_prefix}DeviceConfig/{ndev.name}.cfg"
-        if ndev.name not in cfg_map:
-            entries[cfg_key] = _build_default_cfg(ndev).encode("utf-8")
-            lower_entry_map[cfg_key.lower()] = cfg_key
-        new_info = {
-            "resourceName": ndev.name,
-            "resourceCategory": ndev.template.category,
-            "resourceModel": ndev.template.net_model,
-            "resourceVersion": ndev.template.version,
-            "configPath": f"DeviceConfig\\{ndev.name}.cfg",
-        }
-        dev_info_list.append(new_info)
-        dev_info_by_lower[ndev.name.lower()] = new_info
-        pj_dirty = True
-
-    updated_configs: list[str] = []
-    for dev_name, raw_cfg in cfg_map.items():
-        cfg_key = _cfg_zip_key(dev_name)
-        if mode == "append" and cfg_key in entries:
-            existing_cfg = entries[cfg_key].decode("utf-8", errors="replace")
-            final_cfg = _merge_append_config(existing_cfg, raw_cfg)
-        else:
-            final_cfg = _normalize_config_text(raw_cfg)
-            if not final_cfg:
-                final_cfg = _build_default_cfg(by_name[dev_name])
-        entries[cfg_key] = final_cfg.encode("utf-8")
-        lower_entry_map[cfg_key.lower()] = cfg_key
-        updated_configs.append(dev_name)
-
-        # Ensure project.json references this config file
-        info_item = dev_info_by_lower.get(dev_name.lower())
-        if info_item is not None:
-            if not info_item.get("configPath"):
-                info_item["configPath"] = f"DeviceConfig\\{dev_name}.cfg"
-                pj_dirty = True
-        else:
-            pdev = by_name[dev_name]
-            new_info = {
-                "resourceName": pdev.name,
-                "resourceCategory": pdev.template.category,
-                "resourceModel": pdev.template.net_model,
-                "resourceVersion": pdev.template.version,
-                "configPath": f"DeviceConfig\\{pdev.name}.cfg",
+            pinfo = project_json.setdefault("projectInfo", {})
+            dev_info_list: list[dict[str, Any]] = project_json.setdefault("deviceInfoList", [])
+            dev_info_by_lower: dict[str, dict[str, Any]] = {
+                str(item.get("resourceName", "")).lower(): item
+                for item in dev_info_list
+                if isinstance(item, dict) and item.get("resourceName")
             }
-            dev_info_list.append(new_info)
-            dev_info_by_lower[dev_name.lower()] = new_info
-            pj_dirty = True
 
-    # 4. Patch `.net` only if topology structure changed (preserve byte-for-byte otherwise)
-    if added_devices or added_links:
-        patched_net = _patch_net_text(net_text, new_links_for_existing, added_devices)
-        entries[net_member] = patched_net.encode("utf-8")
-        updated_topo = parse_net_text(patched_net, str(archive_path), slug)
-    else:
-        updated_topo = topo
+            # Build unified device map from existing `.net`
+            by_name: dict[str, PlannedDevice] = {}
+            existing_names: set[str] = set()
+            max_device_id = 0
+            for td in topo.devices:
+                did = td.device_id or 0
+                if did > max_device_id:
+                    max_device_id = did
+                cx, cy, cz = coords.get(td.name, (0.0, 0.0, 5.0))
+                pdev = PlannedDevice(
+                    name=td.name,
+                    template=_fallback_template(td.model),
+                    device_id=did,
+                    bridge_mac=td.bridge_mac,
+                    x=cx,
+                    y=cy,
+                    z=cz,
+                    links=dict(td.links),
+                )
+                by_name[td.name] = pdev
+                existing_names.add(td.name)
 
-    # 5. Update project.json and embedded README.md when needed
-    if description is not None:
-        pinfo["introduction"] = description
-        pj_dirty = True
+            lower_entry_map = {k.replace("\\", "/").lower(): k for k in existing_names_list}
+            deletes: set[str] = set()
+            pj_dirty = False
 
-    if pj_dirty:
-        entries[pj_member] = json.dumps(project_json, ensure_ascii=False, indent=1).encode("utf-8")
+            def _cfg_zip_key(dev_name: str) -> str:
+                item = dev_info_by_lower.get(dev_name.lower())
+                if item and item.get("configPath"):
+                    rel = str(item["configPath"]).replace("\\", "/").lstrip("/")
+                    cand = (
+                        f"{zip_prefix}{rel}"
+                        if not rel.lower().startswith(zip_prefix.lower())
+                        else rel
+                    )
+                    if cand.lower() in lower_entry_map:
+                        return lower_entry_map[cand.lower()]
+                    return cand
+                default_key = f"{zip_prefix}DeviceConfig/{dev_name}.cfg"
+                if default_key.lower() in lower_entry_map:
+                    return lower_entry_map[default_key.lower()]
+                return default_key
 
-    if added_devices or added_links or description is not None:
-        readme_member = f"{zip_prefix}README.md"
-        if readme_member.lower() in lower_entry_map:
-            readme_member = lower_entry_map[readme_member.lower()]
-        readme_text = _render_readme(
-            project_name=str(pinfo.get("name") or slug),
-            description=str(pinfo.get("introduction") or ""),
-            devices_meta=[
-                {
-                    "name": d.name,
-                    "model": d.model,
-                    "device_id": d.device_id,
+            # 0a. Plan device removals (before link/device additions so freed ports & names can be reused)
+            removed_device_names: list[str] = []
+            removed_device_set: set[str] = set()
+            removed_ports_by_dev: dict[str, set[str]] = {}
+            removed_links_out: list[dict[str, str]] = []
+
+            if remove_devices:
+                lower_to_canon_rm = {n.lower(): n for n in by_name}
+                for raw_rm in remove_devices:
+                    rn = str(raw_rm).strip()
+                    if not rn:
+                        continue
+                    canon = by_name[rn].name if rn in by_name else lower_to_canon_rm.get(rn.lower())
+                    if canon is None:
+                        raise ValueError(
+                            f"Cannot remove unknown device '{rn}'. "
+                            f"Known devices: {', '.join(by_name)}."
+                        )
+                    if canon in removed_device_set:
+                        continue
+                    removed_device_set.add(canon)
+                    removed_device_names.append(canon)
+
+                # Clean peer links pointing to any removed device, and mark its .cfg for deletion
+                for rm_name in removed_device_names:
+                    rm_dev = by_name[rm_name]
+                    for local_port, remote_spec in list(rm_dev.links.items()):
+                        rparts = remote_spec.split(None, 1)
+                        rdev_name = rparts[0] if rparts else ""
+                        rport = rparts[1] if len(rparts) > 1 else ""
+                        if rdev_name in by_name and rdev_name not in removed_device_set:
+                            peer = by_name[rdev_name]
+                            matched_peer_ports = [
+                                pp
+                                for pp, rspec in list(peer.links.items())
+                                if (rport and pp.lower() == rport.lower())
+                                or rspec.split(None, 1)[0].lower() == rm_name.lower()
+                            ]
+                            for pp in matched_peer_ports:
+                                peer.links.pop(pp, None)
+                                removed_ports_by_dev.setdefault(peer.name, set()).add(pp.lower())
+                        removed_links_out.append(
+                            {
+                                "from_device": rm_name,
+                                "from_port": local_port,
+                                "to_device": rdev_name,
+                                "to_port": rport,
+                            }
+                        )
+
+                    cfg_key = _cfg_zip_key(rm_name)
+                    if cfg_key in existing_member_set:
+                        deletes.add(cfg_key)
+                    by_name.pop(rm_name, None)
+                    existing_names.discard(rm_name)
+                    dev_info_by_lower.pop(rm_name.lower(), None)
+
+                if removed_device_set:
+                    rm_low = {n.lower() for n in removed_device_set}
+                    project_json["deviceInfoList"] = [
+                        item
+                        for item in dev_info_list
+                        if not (
+                            isinstance(item, dict)
+                            and str(item.get("resourceName", "")).lower() in rm_low
+                        )
+                    ]
+                    dev_info_list = project_json["deviceInfoList"]
+                    pj_dirty = True
+
+            # 0b. Plan explicit link removals
+            if remove_links:
+                lower_to_canon_rl = {n.lower(): n for n in by_name}
+
+                def _canon_rm_dev(raw_name: str) -> str:
+                    if raw_name in by_name:
+                        return raw_name
+                    low = raw_name.lower()
+                    if low in lower_to_canon_rl:
+                        return lower_to_canon_rl[low]
+                    raise ValueError(
+                        f"remove_links references unknown device '{raw_name}'. "
+                        f"Known devices: {', '.join(by_name)}."
+                    )
+
+                for raw_link in remove_links:
+                    if isinstance(raw_link, (list, tuple)) and len(raw_link) == 2:
+                        d1, p1 = _parse_endpoint(str(raw_link[0]))
+                        d2, p2 = _parse_endpoint(str(raw_link[1]))
+                    elif isinstance(raw_link, dict):
+                        if "from_device" in raw_link and "to_device" in raw_link:
+                            d1 = str(raw_link["from_device"]).strip()
+                            p1 = str(raw_link.get("from_port") or "").strip() or None
+                            d2 = str(raw_link["to_device"]).strip()
+                            p2 = str(raw_link.get("to_port") or "").strip() or None
+                        elif "from" in raw_link and "to" in raw_link:
+                            d1, p1 = _parse_endpoint(str(raw_link["from"]))
+                            d2, p2 = _parse_endpoint(str(raw_link["to"]))
+                        else:
+                            raise ValueError(f"Invalid remove_links specification: {raw_link}")
+                    else:
+                        raise ValueError(f"Unsupported remove_links format: {raw_link}")
+
+                    c1, c2 = _canon_rm_dev(d1), _canon_rm_dev(d2)
+                    dev1, dev2 = by_name[c1], by_name[c2]
+                    norm_p1 = normalize_hcl_port(p1, dev1.template).lower() if p1 else None
+                    norm_p2 = normalize_hcl_port(p2, dev2.template).lower() if p2 else None
+
+                    matched_pairs: list[tuple[str, str]] = []
+                    for lp, rspec in list(dev1.links.items()):
+                        rparts = rspec.split(None, 1)
+                        rdev = rparts[0] if rparts else ""
+                        rp = rparts[1] if len(rparts) > 1 else ""
+                        if rdev.lower() != dev2.name.lower():
+                            continue
+                        if norm_p1 and lp.lower() != norm_p1:
+                            continue
+                        if norm_p2 and rp.lower() != norm_p2:
+                            continue
+                        matched_pairs.append((lp, rp))
+
+                    if not matched_pairs:
+                        raise ValueError(
+                            f"No existing link found matching {dev1.name}"
+                            f"{(':' + p1) if p1 else ''} <-> {dev2.name}{(':' + p2) if p2 else ''}."
+                        )
+
+                    for lp, rp in matched_pairs:
+                        dev1.links.pop(lp, None)
+                        removed_ports_by_dev.setdefault(dev1.name, set()).add(lp.lower())
+                        # Find exact key on dev2 (case-insensitive)
+                        for kp in list(dev2.links.keys()):
+                            if kp.lower() == rp.lower():
+                                dev2.links.pop(kp, None)
+                                removed_ports_by_dev.setdefault(dev2.name, set()).add(kp.lower())
+                                break
+                        removed_links_out.append(
+                            {
+                                "from_device": dev1.name,
+                                "from_port": lp,
+                                "to_device": dev2.name,
+                                "to_port": rp,
+                            }
+                        )
+
+            # 1. Plan any newly added devices
+            added_devices: list[PlannedDevice] = []
+            layer_y = {0: -200.0, 1: -10.0, 2: 180.0}
+            spacing_x = 210.0
+            if add_devices:
+                existing_lower = {n.lower() for n in by_name}
+                next_id = max_device_id + 1
+                for idx, spec in enumerate(add_devices, start=1):
+                    name = str(spec.get("name", "")).strip()
+                    if not name:
+                        raise ValueError(f"New device #{idx} is missing a 'name'.")
+                    if name.lower() in existing_lower:
+                        raise ValueError(f"Device '{name}' already exists in {archive_path.name}.")
+                    model = str(spec.get("model", "MSR36-20")).strip()
+                    tmpl = resolve_device_template(model)
+
+                    if "x" in spec and spec["x"] is not None:
+                        x = float(spec["x"])
+                    else:
+                        target_y = (
+                            float(spec["y"])
+                            if "y" in spec and spec["y"] is not None
+                            else layer_y[tmpl.layer]
+                        )
+                        same_row_xs = [
+                            d.x for d in by_name.values() if abs(d.y - target_y) <= 60.0
+                        ]
+                        x = round((max(same_row_xs) + spacing_x) if same_row_xs else 0.0, 1)
+
+                    y = (
+                        float(spec["y"])
+                        if "y" in spec and spec["y"] is not None
+                        else layer_y[tmpl.layer]
+                    )
+
+                    pdev = PlannedDevice(
+                        name=name,
+                        template=tmpl,
+                        device_id=next_id,
+                        bridge_mac=_make_bridge_mac(slug, next_id),
+                        x=x,
+                        y=y,
+                    )
+                    next_id += 1
+                    by_name[name] = pdev
+                    existing_lower.add(name.lower())
+                    added_devices.append(pdev)
+
+            # 2. Plan any newly added links
+            added_links: list[dict[str, str]] = []
+            new_links_for_existing: dict[str, list[tuple[str, str]]] = {}
+            if add_links:
+                lower_to_canon = {n.lower(): n for n in by_name}
+
+                def _canon_dev(raw_name: str) -> str:
+                    if raw_name in by_name:
+                        return raw_name
+                    low = raw_name.lower()
+                    if low in lower_to_canon:
+                        return lower_to_canon[low]
+                    raise ValueError(
+                        f"Link references unknown device '{raw_name}'. "
+                        f"Known devices: {', '.join(by_name)}."
+                    )
+
+                for raw_link in add_links:
+                    if isinstance(raw_link, (list, tuple)) and len(raw_link) == 2:
+                        d1, p1 = _parse_endpoint(str(raw_link[0]))
+                        d2, p2 = _parse_endpoint(str(raw_link[1]))
+                    elif isinstance(raw_link, dict):
+                        if "from_device" in raw_link and "to_device" in raw_link:
+                            d1 = str(raw_link["from_device"]).strip()
+                            p1 = str(raw_link.get("from_port") or "").strip() or None
+                            d2 = str(raw_link["to_device"]).strip()
+                            p2 = str(raw_link.get("to_port") or "").strip() or None
+                        elif "from" in raw_link and "to" in raw_link:
+                            d1, p1 = _parse_endpoint(str(raw_link["from"]))
+                            d2, p2 = _parse_endpoint(str(raw_link["to"]))
+                        else:
+                            raise ValueError(f"Invalid link specification: {raw_link}")
+                    else:
+                        raise ValueError(f"Unsupported link format: {raw_link}")
+
+                    c1, c2 = _canon_dev(d1), _canon_dev(d2)
+                    if c1 == c2:
+                        raise ValueError(f"Self-loop link on device '{c1}' is not supported.")
+
+                    dev1, dev2 = by_name[c1], by_name[c2]
+                    port1 = normalize_hcl_port(p1, dev1.template) if p1 else _next_free_port(dev1)
+                    port2 = normalize_hcl_port(p2, dev2.template) if p2 else _next_free_port(dev2)
+
+                    if port1 in dev1.links:
+                        raise ValueError(
+                            f"Port conflict: {dev1.name} {port1} is already connected to {dev1.links[port1]}."
+                        )
+                    if port2 in dev2.links:
+                        raise ValueError(
+                            f"Port conflict: {dev2.name} {port2} is already connected to {dev2.links[port2]}."
+                        )
+
+                    dev1.links[port1] = f"{dev2.name} {port2}"
+                    dev2.links[port2] = f"{dev1.name} {port1}"
+                    if dev1.name in existing_names:
+                        new_links_for_existing.setdefault(dev1.name, []).append(
+                            (port1, f"{dev2.name} {port2}")
+                        )
+                    if dev2.name in existing_names:
+                        new_links_for_existing.setdefault(dev2.name, []).append(
+                            (port2, f"{dev1.name} {port1}")
+                        )
+                    added_links.append(
+                        {
+                            "from_device": dev1.name,
+                            "from_port": port1,
+                            "to_device": dev2.name,
+                            "to_port": port2,
+                        }
+                    )
+
+            # 3. Resolve and stage only modified entries (keep untouched members streamed on disk)
+            all_dev_names = list(by_name.keys())
+            base_cfg_map = _resolve_config_keys(base_configs, all_dev_names)
+            cfg_map = _resolve_config_keys(configs, all_dev_names)
+
+            overrides: dict[str, bytes] = {}
+
+            def _ensure_dev_in_project_json(dev_name: str) -> None:
+                nonlocal pj_dirty
+                info_item = dev_info_by_lower.get(dev_name.lower())
+                if info_item is not None:
+                    if not info_item.get("configPath"):
+                        info_item["configPath"] = f"DeviceConfig\\{dev_name}.cfg"
+                        pj_dirty = True
+                else:
+                    pdev = by_name[dev_name]
+                    new_info = {
+                        "resourceName": pdev.name,
+                        "resourceCategory": pdev.template.category,
+                        "resourceModel": pdev.template.net_model,
+                        "resourceVersion": pdev.template.version,
+                        "configPath": f"DeviceConfig\\{pdev.name}.cfg",
+                    }
+                    dev_info_list.append(new_info)
+                    dev_info_by_lower[pdev.name.lower()] = new_info
+                    pj_dirty = True
+
+            # Ensure newly added devices get default configs + project.json entries
+            for ndev in added_devices:
+                cfg_key = f"{zip_prefix}DeviceConfig/{ndev.name}.cfg"
+                if ndev.name not in cfg_map and ndev.name not in base_cfg_map:
+                    overrides[cfg_key] = _build_default_cfg(ndev).encode("utf-8")
+                    lower_entry_map[cfg_key.lower()] = cfg_key
+                new_info = {
+                    "resourceName": ndev.name,
+                    "resourceCategory": ndev.template.category,
+                    "resourceModel": ndev.template.net_model,
+                    "resourceVersion": ndev.template.version,
+                    "configPath": f"DeviceConfig\\{ndev.name}.cfg",
                 }
-                for d in updated_topo.devices
-            ],
-            links=updated_topo.links,
-        )
-        entries[readme_member] = readme_text.encode("utf-8")
+                dev_info_list.append(new_info)
+                dev_info_by_lower[ndev.name.lower()] = new_info
+                pj_dirty = True
 
-    # 6. Atomically rewrite the exact same `.hcl` file
-    _write_zip_atomic(archive_path, entries)
+            updated_configs_set: set[str] = set()
+            updated_configs_order: list[str] = []
+
+            def _record_updated(dev_name: str) -> None:
+                if dev_name not in updated_configs_set:
+                    updated_configs_set.add(dev_name)
+                    updated_configs_order.append(dev_name)
+
+            # Apply base_configs first (always replace mode)
+            for dev_name, raw_cfg in base_cfg_map.items():
+                cfg_key = _cfg_zip_key(dev_name)
+                final_cfg = _normalize_config_text(raw_cfg)
+                if not final_cfg:
+                    final_cfg = _build_default_cfg(by_name[dev_name])
+                overrides[cfg_key] = final_cfg.encode("utf-8")
+                lower_entry_map[cfg_key.lower()] = cfg_key
+                _record_updated(dev_name)
+                _ensure_dev_in_project_json(dev_name)
+
+            # Apply primary configs (replace or append)
+            for dev_name, raw_cfg in cfg_map.items():
+                cfg_key = _cfg_zip_key(dev_name)
+                if mode == "append" and (cfg_key in overrides or cfg_key in existing_member_set):
+                    if cfg_key in overrides:
+                        existing_cfg = overrides[cfg_key].decode("utf-8", errors="replace")
+                    else:
+                        existing_cfg = zf.read(cfg_key).decode("utf-8", errors="replace")
+                    final_cfg = _merge_append_config(existing_cfg, raw_cfg)
+                else:
+                    final_cfg = _normalize_config_text(raw_cfg)
+                    if not final_cfg:
+                        final_cfg = _build_default_cfg(by_name[dev_name])
+                overrides[cfg_key] = final_cfg.encode("utf-8")
+                lower_entry_map[cfg_key.lower()] = cfg_key
+                _record_updated(dev_name)
+                _ensure_dev_in_project_json(dev_name)
+
+            # 4. Patch `.net` only if topology structure changed (preserve byte-for-byte otherwise)
+            topo_changed = bool(
+                added_devices or added_links or removed_device_set or removed_ports_by_dev
+            )
+            if topo_changed:
+                patched_net = _patch_net_text(
+                    net_text,
+                    new_links_for_existing,
+                    added_devices,
+                    removed_devices=removed_device_set,
+                    removed_ports_by_dev=removed_ports_by_dev,
+                )
+                overrides[net_member] = patched_net.encode("utf-8")
+                updated_topo = parse_net_text(patched_net, str(archive_path), slug)
+            else:
+                updated_topo = topo
+
+            # 5. Update project.json and embedded README.md when needed
+            if description is not None:
+                pinfo["introduction"] = description
+                pj_dirty = True
+
+            if pj_dirty:
+                overrides[pj_member] = json.dumps(
+                    project_json, ensure_ascii=False, indent=1
+                ).encode("utf-8")
+
+            if topo_changed or description is not None:
+                readme_member = f"{zip_prefix}README.md"
+                if readme_member.lower() in lower_entry_map:
+                    readme_member = lower_entry_map[readme_member.lower()]
+                readme_text = _render_readme(
+                    project_name=str(pinfo.get("name") or slug),
+                    description=str(pinfo.get("introduction") or ""),
+                    devices_meta=[
+                        {
+                            "name": d.name,
+                            "model": d.model,
+                            "device_id": d.device_id,
+                        }
+                        for d in updated_topo.devices
+                    ],
+                    links=updated_topo.links,
+                )
+                overrides[readme_member] = readme_text.encode("utf-8")
+
+        # 6. Atomically rewrite the exact same `.hcl` file, streaming untouched members
+        final_members = _rewrite_zip_streaming_atomic(archive_path, overrides, deletes=deletes)
 
     embedded_cfgs = sorted(
-        k for k in entries if k.replace("\\", "/").lower().endswith(".cfg")
+        k for k in final_members if k.replace("\\", "/").lower().endswith(".cfg")
     )
     return {
         "ok": True,
         "hcl_archive": str(archive_path),
         "project_name": str(pinfo.get("name") or slug),
         "config_mode": mode,
-        "updated_configs": updated_configs,
+        "updated_configs": updated_configs_order,
         "added_devices": [d.name for d in added_devices],
         "added_links": added_links,
+        "removed_devices": removed_device_names,
+        "removed_links": removed_links_out,
         "device_count": len(updated_topo.devices),
         "link_count": len(updated_topo.links),
         "embedded_configs": embedded_cfgs,

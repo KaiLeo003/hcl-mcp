@@ -11,7 +11,6 @@ from typing import Any
 
 from . import __version__
 from .discovery import find_hcl_install_dir, find_vboxmanage
-from .server import hcl_status, run
 
 
 def _build_stdio_entry() -> dict[str, Any]:
@@ -148,6 +147,23 @@ def main(argv: list[str] | None = None) -> None:
         help="Bind port for streamable-http mode (default: 8765).",
     )
     parser.add_argument(
+        "--profile",
+        choices=("full", "core"),
+        default=None,
+        help="Tool profile: 'full' (all tools, default) or 'core' (11 essential tools for lower token usage).",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="Optional Bearer API key for streamable-http mode (or set HCL_MCP_API_KEY).",
+    )
+    parser.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        default=None,
+        help="Diagnostic stderr log level (default: WARNING, or set HCL_MCP_LOG_LEVEL).",
+    )
+    parser.add_argument(
         "--print-config",
         choices=("antigravity", "claude", "cursor", "windsurf", "cline", "cherry", "trae", "workbuddy", "dsh", "codex", "http", "all"),
         default=None,
@@ -161,8 +177,15 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
 
+    if args.log_level:
+        from .logging_utils import configure_logging
+
+        configure_logging(args.log_level)
+
     if args.doctor:
-        print(json.dumps(hcl_status(), ensure_ascii=False, indent=2))
+        from .server import get_hcl_status
+
+        print(json.dumps(get_hcl_status(), ensure_ascii=False, indent=2))
         return
 
     if args.print_config:
@@ -179,7 +202,15 @@ def main(argv: list[str] | None = None) -> None:
                 print(json.dumps(item, ensure_ascii=False, indent=2))
         return
 
-    run(transport=args.transport, host=args.host, port=args.port)
+    from .server import run
+
+    run(
+        transport=args.transport,
+        host=args.host,
+        port=args.port,
+        profile=args.profile,
+        api_key=args.api_key,
+    )
 
 
 if __name__ == "__main__":

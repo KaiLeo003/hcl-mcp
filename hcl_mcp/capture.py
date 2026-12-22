@@ -23,7 +23,10 @@ from .discovery import (
     find_hcl_projects_dir,
     parse_hcl_project,
 )
+from .logging_utils import get_logger
 from .topology_builder import DEVICE_CATALOG, normalize_hcl_port, resolve_device_template
+
+logger = get_logger(__name__)
 
 
 OSPF_TYPES = {
@@ -86,12 +89,18 @@ def _decode_ipv4(ip_bytes: bytes, depth: int = 0) -> dict[str, Any]:
         return {"protocol": "IPv4-Truncated", "summary": f"len={len(ip_bytes)}"}
     ver_ihl = ip_bytes[0]
     ihl = (ver_ihl & 0x0F) * 4
+    if ihl < 20 or ihl > len(ip_bytes):
+        return {
+            "protocol": "IPv4-Malformed",
+            "summary": f"invalid ihl={ihl} len={len(ip_bytes)}",
+        }
     total_len = struct.unpack("!H", ip_bytes[2:4])[0]
     ttl = ip_bytes[8]
     proto = ip_bytes[9]
     src = _fmt_ip(ip_bytes[12:16])
     dst = _fmt_ip(ip_bytes[16:20])
-    payload = ip_bytes[ihl:total_len] if total_len <= len(ip_bytes) else ip_bytes[ihl:]
+    end_idx = total_len if ihl <= total_len <= len(ip_bytes) else len(ip_bytes)
+    payload = ip_bytes[ihl:end_idx]
 
     info: dict[str, Any] = {
         "src": src,
@@ -298,6 +307,82 @@ def _decode_frame(pkt: bytes) -> dict[str, Any] | None:
     return base
 
 
+def _classify_ipv4_proto_fast(ip_bytes: bytes, ip_off: int, ip_len: int) -> str:
+    if ip_len < 20:
+        return "IPv4-Truncated"
+    ihl = (ip_bytes[ip_off] & 0x0F) * 4
+    if ihl < 20 or ihl > ip_len:
+        return "IPv4-Malformed"
+    total_len = struct.unpack_from("!H", ip_bytes, ip_off + 2)[0]
+    end_len = total_len if ihl <= total_len <= ip_len else ip_len
+    pay_off = ip_off + ihl
+    pay_len = end_len - ihl
+    proto = ip_bytes[ip_off + 9]
+    if proto == 1 and pay_len >= 4:
+        return "ICMP"
+    if proto == 89 and pay_len >= 24:
+        return "OSPF"
+    if proto == 47 and pay_len >= 4:
+        return "GRE"
+    if proto == 6 and pay_len >= 20:
+        sport, dport = struct.unpack_from("!HH", ip_bytes, pay_off)
+        return TCP_WELL_KNOWN.get(dport) or TCP_WELL_KNOWN.get(sport) or "TCP"
+    if proto == 17 and pay_len >= 8:
+        sport, dport = struct.unpack_from("!HH", ip_bytes, pay_off)
+        return UDP_WELL_KNOWN.get(dport) or UDP_WELL_KNOWN.get(sport) or "UDP"
+    return f"IP-Proto-{proto}"
+
+
+def _classify_frame_fast(pkt: bytes) -> tuple[str | None, bool]:
+    """Lightweight protocol classifier used after `max_packets` is reached (no filter active)."""
+    plen = len(pkt)
+    if plen < 14:
+        return None, False
+    eth_type = struct.unpack_from("!H", pkt, 12)[0]
+    offset = 14
+    if eth_type == 0x8100 and plen >= 18:
+        eth_type = struct.unpack_from("!H", pkt, 16)[0]
+        offset = 18
+    if eth_type == 0xB003:
+        return "HCL-Keepalive", True
+    if eth_type == 0xB004:
+        body_len = plen - offset
+        ppp_off = 2
+        if body_len >= 6 and pkt[offset + 2 : offset + 4] == b"\xff\x03":
+            ppp_off = 4
+        if body_len >= ppp_off + 2:
+            ppp_proto = struct.unpack_from("!H", pkt, offset + ppp_off)[0]
+            ip_off = offset + ppp_off + 2
+            ip_len = plen - ip_off
+            if ppp_proto == 0x0021 and ip_len >= 20:
+                return _classify_ipv4_proto_fast(pkt, ip_off, ip_len), False
+            return PPP_PROTOS.get(ppp_proto, f"PPP-0x{ppp_proto:04x}"), False
+        return "HCL-Serial", False
+    if eth_type == 0x0800:
+        return _classify_ipv4_proto_fast(pkt, offset, plen - offset), False
+    if eth_type == 0x0806 and plen >= offset + 28:
+        return "ARP", False
+    if eth_type == 0x86DD and plen >= offset + 40:
+        nh = pkt[offset + 6]
+        return ("ICMPv6" if nh == 58 else "IPv6"), False
+    if eth_type == 0x88CC:
+        return "LLDP", False
+    if eth_type <= 1500 and plen >= offset + 3:
+        dsap, ssap = pkt[offset], pkt[offset + 1]
+        if dsap == 0x42 and ssap == 0x42:
+            return "STP", False
+        return f"LLC-0x{dsap:02x}", False
+    return f"ETH-0x{eth_type:04x}", False
+
+
+_PCAP_MAGIC_SPECS: dict[int, tuple[str, float]] = {
+    0xA1B2C3D4: ("<", 1_000_000.0),      # Little-endian microsecond
+    0xA1B23C4D: ("<", 1_000_000_000.0),  # Little-endian nanosecond
+    0xD4C3B2A1: (">", 1_000_000.0),      # Big-endian microsecond
+    0x4D3CB2A1: (">", 1_000_000_000.0),  # Big-endian nanosecond
+}
+
+
 def parse_pcap_file(
     pcap_path: str | Path,
     filter_protocol: str | None = None,
@@ -305,81 +390,116 @@ def parse_pcap_file(
     include_hcl_keepalive: bool = False,
     max_packets: int = 60,
 ) -> dict[str, Any]:
-    """Parse a standard libpcap (`.pcap`) file into structured packet summaries."""
+    """Stream-parse a standard libpcap (`.pcap`) file into structured packet summaries."""
     path = Path(pcap_path)
     if not path.is_file():
         raise FileNotFoundError(f"PCAP file not found: {pcap_path}")
 
-    data = path.read_bytes()
-    if len(data) < 24:
+    file_size = path.stat().st_size
+    if file_size < 24:
         return {
             "pcap_file": str(path),
-            "file_bytes": len(data),
+            "file_bytes": file_size,
             "total_raw_packets": 0,
             "matched_packets": 0,
             "protocol_summary": {},
             "packets": [],
         }
 
-    magic_le = struct.unpack("<I", data[:4])[0]
-    endian = "<" if magic_le in (0xA1B2C3D4, 0xA1B23C4D) else ">"
-
     proto_f = filter_protocol.strip().lower() if filter_protocol else None
     ip_f = filter_ip.strip().lower() if filter_ip else None
+    has_text_filter = bool(proto_f or ip_f)
 
-    off = 24
     raw_count = 0
     matched_count = 0
     proto_counts: Counter[str] = Counter()
     packets: list[dict[str, Any]] = []
     first_ts: float | None = None
 
-    while off + 16 <= len(data):
-        ts_sec, ts_usec, incl_len, _orig_len = struct.unpack(
-            f"{endian}IIII", data[off : off + 16]
-        )
-        off += 16
-        if off + incl_len > len(data):
-            break
-        raw_pkt = data[off : off + incl_len]
-        off += incl_len
-        raw_count += 1
+    with path.open("rb") as fh:
+        ghdr = fh.read(24)
+        if len(ghdr) < 24:
+            return {
+                "pcap_file": str(path),
+                "file_bytes": len(ghdr),
+                "total_raw_packets": 0,
+                "matched_packets": 0,
+                "protocol_summary": {},
+                "packets": [],
+            }
 
-        decoded = _decode_frame(raw_pkt)
-        if decoded is None:
-            continue
-        if decoded.get("is_hcl_keepalive") and not include_hcl_keepalive:
-            continue
+        magic_le = struct.unpack("<I", ghdr[:4])[0]
+        if magic_le == 0x0A0D0D0A:
+            raise ValueError(
+                f"File '{path.name}' is in PCAPNG format, not standard libpcap (.pcap). "
+                "Export as libpcap (.pcap) in Wireshark or editcap to parse it."
+            )
+        spec = _PCAP_MAGIC_SPECS.get(magic_le)
+        if spec is None:
+            raise ValueError(
+                f"Unrecognized or corrupted PCAP file '{path.name}' (magic=0x{magic_le:08x})."
+            )
+        endian, ts_div = spec
+        pkt_hdr_struct = struct.Struct(f"{endian}IIII")
+        read = fh.read
 
-        ts = ts_sec + ts_usec / 1_000_000.0
-        if first_ts is None:
-            first_ts = ts
-        decoded["rel_time_s"] = round(ts - first_ts, 4)
-        decoded["no"] = raw_count
+        while True:
+            phdr = read(16)
+            if len(phdr) < 16:
+                break
+            ts_sec, ts_subsec, incl_len, _orig_len = pkt_hdr_struct.unpack(phdr)
+            if incl_len > file_size:
+                break
+            raw_pkt = read(incl_len)
+            if len(raw_pkt) < incl_len:
+                break
+            raw_count += 1
 
-        proto_name = str(decoded.get("protocol", "UNKNOWN"))
-        if proto_f:
-            summary_low = str(decoded.get("summary", "")).lower()
-            if proto_f not in proto_name.lower() and proto_f not in summary_low:
+            # Fast path once sample list is full and no text filter needs full summaries
+            if len(packets) >= max_packets and not has_text_filter:
+                proto_name, is_ka = _classify_frame_fast(raw_pkt)
+                if proto_name is None:
+                    continue
+                if is_ka and not include_hcl_keepalive:
+                    continue
+                matched_count += 1
+                proto_counts[proto_name] += 1
                 continue
-        if ip_f:
-            hay = " ".join(
-                str(decoded.get(k, ""))
-                for k in ("src", "dst", "summary")
-            ).lower()
-            if ip_f not in hay:
+
+            decoded = _decode_frame(raw_pkt)
+            if decoded is None:
+                continue
+            if decoded.get("is_hcl_keepalive") and not include_hcl_keepalive:
                 continue
 
-        matched_count += 1
-        proto_counts[proto_name] += 1
-        if len(packets) < max_packets:
-            # Keep clean concise packet dict
-            decoded.pop("is_hcl_keepalive", None)
-            packets.append(decoded)
+            ts = ts_sec + ts_subsec / ts_div
+            if first_ts is None:
+                first_ts = ts
+            decoded["rel_time_s"] = round(ts - first_ts, 4)
+            decoded["no"] = raw_count
+
+            proto_name = str(decoded.get("protocol", "UNKNOWN"))
+            if proto_f:
+                summary_low = str(decoded.get("summary", "")).lower()
+                if proto_f not in proto_name.lower() and proto_f not in summary_low:
+                    continue
+            if ip_f:
+                hay = " ".join(
+                    str(decoded.get(k, ""))
+                    for k in ("src", "dst", "summary")
+                ).lower()
+                if ip_f not in hay:
+                    continue
+
+            matched_count += 1
+            proto_counts[proto_name] += 1
+            if len(packets) < max_packets:
+                decoded.pop("is_hcl_keepalive", None)
+                packets.append(decoded)
 
     return {
         "pcap_file": str(path),
-        "file_bytes": len(data),
+        "file_bytes": file_size,
         "total_raw_packets": raw_count,
         "matched_packets": matched_count,
         "truncated": matched_count > len(packets),
@@ -414,8 +534,8 @@ def resolve_vm_nic_map(vm: DiscoveredDevice) -> list[dict[str, Any]]:
                     ):
                         topo_links = list(td.links.items())
                         break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to map topology links for %s: %s", vm.device_name, exc)
 
     nic_entries: list[dict[str, Any]] = []
     for i, nic_idx in enumerate(active_nics):
@@ -517,8 +637,8 @@ def start_nic_trace(vm_uuid: str, nic_index: int, pcap_file: Path) -> None:
 def stop_nic_trace(vm_uuid: str, nic_index: int) -> None:
     try:
         _run_vboxmanage(["controlvm", vm_uuid, f"nictrace{nic_index}", "off"])
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to stop nictrace%d on VM %s: %s", nic_index, vm_uuid, exc)
 
 
 def default_capture_dir() -> Path:
@@ -529,7 +649,29 @@ def default_capture_dir() -> Path:
 
 
 def make_capture_filename(device_name: str, port_name: str, out_dir: Path) -> Path:
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
     safe_dev = device_name.replace("/", "_").replace(":", "_")
     safe_port = port_name.replace("/", "-").replace(":", "_")
     return out_dir / f"{ts}_{safe_dev}_{safe_port}.pcap"
+
+
+def prune_old_captures(cap_dir: Path, max_files: int) -> list[str]:
+    """Delete oldest `.pcap` files in `cap_dir` when total exceeds `max_files`."""
+    if max_files <= 0 or not cap_dir.is_dir():
+        return []
+    try:
+        files = sorted(
+            cap_dir.glob("*.pcap"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return []
+    removed: list[str] = []
+    for old in files[max_files:]:
+        try:
+            old.unlink(missing_ok=True)
+            removed.append(str(old))
+        except OSError as exc:
+            logger.debug("Could not prune old capture %s: %s", old, exc)
+    return removed

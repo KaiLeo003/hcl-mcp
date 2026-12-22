@@ -71,7 +71,8 @@ flowchart LR
 ```bash
 git clone https://github.com/KaiLeo003/hcl-mcp.git
 cd hcl-mcp
-pip install .
+pip install .            # 标准安装（覆盖 HCL Telnet 转发 / 命名管道 / 拓扑与抓包全部能力）
+# pip install ".[ssh]"   # 可选：若需要通过 Host-Only 管理网走 SSH 连接设备再加装 paramiko
 ```
 
 如需本地二次开发（可编辑模式）：
@@ -191,9 +192,11 @@ env = { PYTHONIOENCODING = "utf-8" }
 # 仅本机访问
 hcl-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 
-# 局域网跨设备访问（例如 Mac / Linux 笔记本远程操控台式机上的 HCL）
-hcl-mcp --transport streamable-http --host 0.0.0.0 --port 8765
+# 局域网跨设备访问（建议配合 --api-key 或环境变量 HCL_MCP_API_KEY 开启 Bearer 鉴权）
+hcl-mcp --transport streamable-http --host 0.0.0.0 --port 8765 --api-key "<自定义密钥>"
 ```
+
+> **精简上下文模式（可选）**：对不支持工具懒加载的客户端，可加 `--profile core` 或在 `env` 中设 `HCL_MCP_PROFILE=core`，仅暴露核心 11 个高频工具以节省约 45% 每轮 Token 消耗。
 
 在远程 AI 客户端或工作流平台中填写 MCP Endpoint：
 
@@ -213,7 +216,7 @@ http://<HCL主机IP>:8765/mcp
 }
 ```
 
-> **安全提示**：HTTP 模式当前未内置鉴权。绑定 `0.0.0.0` 时请仅在可信的个人或实验室局域网中使用，并按需通过 Windows 防火墙限制访问来源。
+> **安全提示**：绑定 `0.0.0.0` 对局域网开放时，强烈建议设置 `--api-key` 或环境变量 `HCL_MCP_API_KEY` 开启 `Authorization: Bearer <token>` 鉴权，并可配合 `HCL_MCP_VM_SCOPE=hcl_only` 限制仅允许操作 HCL 拓扑虚拟机。
 
 ### 5. 关于豆包（Doubao）的说明
 
@@ -226,13 +229,14 @@ http://<HCL主机IP>:8765/mcp
 
 ## 工具、资源与提示词清单
 
-### MCP Tools（19 个）
+### MCP Tools（20 个）
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
 | `hcl_create_topology` | **单文件一键建拓扑**：自动排版、校验连线并默认**仅生成单个 `.hcl` 文件**（不生成散落工程目录），把所有设备启动配置直接打包进该 `.hcl` 内 |
-| `hcl_update_topology` | **单 `.hcl` 原地更新**：向已有 `.hcl` 文件内替换或追加（`append`）设备配置、增补设备/连线，或将运行中设备的最新配置直接回写进这同一个 `.hcl` |
-| `hcl_capture_packets` | **接口热抓包（`.pcap`）**：免装 Wireshark 直接抓取指定接口或全部接口的实时报文并自动解码摘要，支持抓包期间联动触发流量（默认保存至 `~/hcl/projects/captures/`） |
+| `hcl_update_topology` | **单 `.hcl` 原地更新**：向已有 `.hcl` 文件内替换或追加（`append`）设备配置、增删设备与连线（`add/remove_devices`、`add/remove_links`），或将运行中设备的最新配置直接回写进这同一个 `.hcl` |
+| `hcl_diff_config` | **配置差异比对**：以 unified diff 对比设备运行配置与 `.hcl` 内嵌配置（或离线对比两份 `.hcl`），支持按模块过滤 |
+| `hcl_capture_packets` | **接口热抓包（`.pcap`）**：免装 Wireshark 直接抓取指定接口或全部接口的实时报文并自动解码摘要，支持抓包期间联动触发流量、临时抓包自动清理（`keep_pcap=False`）与保留份数轮转（`max_saved_files`） |
 | `hcl_parse_pcap` | **`.pcap` 离线解包与过滤**：对已保存的 `.pcap` 按协议（`ospf/icmp/gre/arp/tcp/udp/stp`）或 IP 过滤分析 |
 | `hcl_debug_capture` | **Comware 受控调试抓包**：短时开启指定 `debugging` 收集控制面日志，结束后强制自动执行 `undo debugging all` 关闭 |
 | `hcl_status` | 检查 HCL 目录、`VBoxManage`、运行中进程、活跃管道、已缓存的 `sysname` 别名与当前会话 |
@@ -340,6 +344,12 @@ http://<HCL主机IP>:8765/mcp
 | `HCL_INSTALL_DIR` | H3C Cloud Lab 安装目录（如 `C:\Program Files\HCL`） |
 | `HCL_VBOXMANAGE` | `VBoxManage.exe` 绝对路径（默认自动优先使用 HCL 目录内置版本） |
 | `HCL_PROJECTS_DIR` | HCL 工程根目录（默认 `~/hcl/projects`） |
+| `HCL_MCP_PROFILE` | 工具集模式：`full`（默认，全部 20 个工具）或 `core`（核心 11 个工具，省约 45% Token） |
+| `HCL_MCP_API_KEY` | 可选：HTTP 模式下开启 `Authorization: Bearer <key>` 鉴权 |
+| `HCL_MCP_VM_SCOPE` | 可选：设为 `hcl_only` 时 `hcl_vm_control` 仅允许操作 HCL 拓扑虚拟机，防止误关宿主机其他 VM |
+| `HCL_MCP_MAX_CAPTURES` | 可选：抓包目录自动保留的最新 `.pcap` 数量上限 |
+| `HCL_MCP_MAX_BACKUPS` | 可选：默认备份目录自动保留的最新备份文件夹数量上限 |
+| `HCL_MCP_LOG_LEVEL` | 可选：诊断日志级别（`DEBUG`/`INFO`/`WARNING`/`ERROR`，仅输出到 `stderr`） |
 | `PYTHONIOENCODING` | Windows 下建议设为 `utf-8`，防止含中文路径或设备类别时出现编码异常 |
 
 ---
@@ -362,16 +372,19 @@ http://<HCL主机IP>:8765/mcp
 
 ```text
 hcl-mcp/
-├── pyproject.toml              # PEP 621 打包配置与 `hcl-mcp` 全局命令行入口
+├── pyproject.toml              # PEP 621 打包配置与 `hcl-mcp` 全局命令行入口（paramiko 为可选 [ssh] 依赖）
 ├── main.py                     # 直接运行入口
 ├── README.md                   # 项目说明文档
+├── tests/
+│   └── test_hcl_mcp.py         # 离线单元测试套件（覆盖 CLI、抓包、拓扑增删改、并发安全与鉴权）
 └── hcl_mcp/
     ├── __init__.py             # 版本号定义
-    ├── cli.py                  # CLI 参数：--transport / --print-config / --doctor
-    ├── server.py               # FastMCP 服务端：19 个 Tools、2 个 Resources、2 个 Prompts
-    ├── discovery.py            # VBoxManage、HCL.log Telnet 端口探活、.net/.hcl 拓扑与配置解析
-    ├── topology_builder.py     # 单文件 .hcl 生成与原地更新引擎（配置替换/追加、增补设备连线）
-    ├── capture.py              # VirtualBox nictrace 热抓包与纯 Python .pcap 解码器
-    ├── transports.py           # Windows Named Pipe、纯 Python Telnet/TCP、Paramiko SSH
-    └── comware.py              # Comware V7/V9 & VPCS 交互引擎、会话池、Ping 解析
+    ├── cli.py                  # CLI 参数：--transport / --profile / --api-key / --log-level / --print-config / --doctor
+    ├── logging_utils.py        # 仅输出到 stderr 的结构化诊断日志器
+    ├── server.py               # 异步 FastMCP 服务端：20 个 Tools、2 个 Resources、2 个 Prompts
+    ├── discovery.py            # VBoxManage 缓存与并发探活、Win32 进程枚举、.net/.hcl 拓扑解析
+    ├── topology_builder.py     # 单文件 .hcl 生成、原地流式更新（增删设备/连线、配置替换/追加与 Diff）
+    ├── capture.py              # VirtualBox nictrace 热抓包与流式纯 Python .pcap 解码器
+    ├── transports.py           # Windows Named Pipe、纯 Python Telnet/TCP（select + 快路径）、延迟加载 Paramiko SSH
+    └── comware.py              # Comware V7/V9 & VPCS 增量交互引擎、会话池、空闲回收与 Ping 解析
 ```
